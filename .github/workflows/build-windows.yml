@@ -1,0 +1,57 @@
+name: Build Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and package Windows x64
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Ensure minimum Xmake version
+        uses: ./.github/actions/ensure-xmake
+        with:
+          minimum-version: '3.1.1'
+
+      - name: Read desktop version
+        id: version
+        shell: pwsh
+        run: |
+          $version = python scripts/version.py show desktop --field version
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Could not read the desktop version from the source tree.'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Configure x64 Release build
+        shell: pwsh
+        env:
+          DESKTOP_VERSION: ${{ steps.version.outputs.version }}
+        run: xmake f -c -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:DESKTOP_VERSION" --USE_CUDA=false -y
+
+      - name: Compile CrossDesk
+        run: xmake b -vy crossdesk
+
+      - name: Package installer
+        shell: pwsh
+        env:
+          DESKTOP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          $env:PATH = "$nsis;$env:PATH"
+          Copy-Item 'apps/desktop/scripts/windows/nsProcess.dll' (Join-Path $nsis 'Plugins/x86-unicode')
+          & './apps/desktop/scripts/windows/pkg_x64.ps1' $env:DESKTOP_VERSION
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-win-x64-${{ steps.version.outputs.version }}
+          path: apps/desktop/scripts/windows/crossdesk-win-x64-${{ steps.version.outputs.version }}.exe
+          if-no-files-found: error
