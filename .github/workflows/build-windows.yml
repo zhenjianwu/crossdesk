@@ -10,6 +10,8 @@ jobs:
   build:
     name: Build and package Windows x64
     runs-on: windows-2022
+    env:
+      XMAKE_GLOBALDIR: D:\xmake_global
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,7 +37,8 @@ jobs:
         shell: pwsh
         env:
           DESKTOP_VERSION: ${{ steps.version.outputs.version }}
-        run: xmake f -c -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:DESKTOP_VERSION" --USE_CUDA=false -y
+        # Build dependencies from source if the precompiled package mirror is incomplete.
+        run: xmake f -c -p windows -a x64 -m release "--CROSSDESK_VERSION=$env:DESKTOP_VERSION" --USE_CUDA=false --policies=package.precompiled:n -vyD
 
       - name: Compile CrossDesk
         run: xmake b -vy crossdesk
