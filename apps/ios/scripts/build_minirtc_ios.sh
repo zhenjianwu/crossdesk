@@ -100,12 +100,24 @@ for host_bin in "${(@s/:/)PATH}"; do
     XMAKE_HOST_PATH+=":${host_bin}"
   fi
 done
-# MiniRTC explicitly uses host Python for its build tools. Check its modules
-# before dependency resolution so a missing setup fails with an actionable error.
-if ! /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" \
-    python3 -B -c 'import setuptools, wheel, pip'; then
-  print -u2 "Host Python 3 with pip, setuptools and wheel is required. Install them in the Python environment on PATH before building."
-  exit 69
+# Xcode launched from Finder can still resolve /usr/bin/python3 to Python 3.9.
+# Meson needs Python 3.10+, even when the older interpreter has pip installed.
+host_python_ready() {
+  /usr/bin/env -i HOME="${HOME}" PATH="${XMAKE_HOST_PATH}" python3 -B -c '
+import sys
+if sys.version_info < (3, 10):
+    sys.exit("Meson requires Python 3.10 or newer")
+import pip, setuptools, wheel
+' >/dev/null 2>&1
+}
+
+if ! host_python_ready; then
+  LOCAL_PYTHON_BIN="${REPO_DIR}/.xmake/ios-python/bin"
+  XMAKE_HOST_PATH="${LOCAL_PYTHON_BIN}:${XMAKE_HOST_PATH}"
+  if ! host_python_ready; then
+    print -u2 "Host Python 3.10 or newer with pip, setuptools and wheel is required. Use a compatible Python on PATH or prepare .xmake/ios-python in the repository root."
+    exit 69
+  fi
 fi
 run_xmake() {
   # Match desktop repository selection: use Xmake defaults unless explicitly

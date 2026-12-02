@@ -57,6 +57,11 @@ function setup_options_and_dependencies(enable_dependencies)
     -- Keep application and build-tool dependencies on the same OpenSSL release.
     add_requireconfs("**.openssl", "**.openssl3",
         {version = "3.3.2", system = false, override = true})
+    if is_plat("macosx") then
+        -- Keep Homebrew dylibs out of the standalone macOS installer.
+        add_requireconfs("openh264", "**.usrsctp",
+            {system = false, configs = {shared = false}, override = true})
+    end
     add_requires("spdlog 1.14.1", {system = false})
     add_requires("slint 1.17.1", {configs = {shared = true}})
     if is_plat("linux") then

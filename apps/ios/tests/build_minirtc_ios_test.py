@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,7 @@ args = sys.argv[1:]
 with (root / "calls.jsonl").open("a") as log:
     log.write(json.dumps(args) + "\n")
 if args[0] == "--version":
+    (root / "host-python").write_text(shutil.which("python3") or "")
     print("xmake fixture")
 elif args[0] == "f":
     if (root / "fail-config").exists():
@@ -101,6 +103,17 @@ elif args[0] == "show":
         self.run_build()
         self.assertEqual(old_times, (self.output.stat().st_mtime_ns, manifest.stat().st_mtime_ns))
         self.assertEqual(["-c" in args for args in self.config_calls()], [True, True, False, False])
+
+    def test_uses_local_python_when_xcode_path_contains_an_old_version(self):
+        self.write_tool("python3", '#!/bin/sh\nexit 1\n')
+        python = self.root / ".xmake/ios-python/bin/python3"
+        python.parent.mkdir(parents=True)
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+
+        self.run_build()
+
+        self.assertEqual(Path((self.root / "host-python").read_text()).resolve(), python.resolve())
 
     def test_archive_content_change_with_same_size_and_mtime_is_merged(self):
         self.run_build()
