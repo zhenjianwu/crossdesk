@@ -62,8 +62,8 @@ final class BackgroundSession implements NativeSession.Listener {
     }
     @Override public void data(JSONObject message) {
         if (view != null) { view.data(message); return; }
-        RemoteDisplayResolutions.Request confirmed=displayResolutions.receive(message);
-        if(confirmed!=null)session.rememberDisplayResolution(confirmed.displayKey,confirmed.mode);
+        RemoteDisplayResolutions.Display confirmed=displayResolutions.receive(message);
+        if(confirmed!=null)session.rememberDisplayResolution(confirmed);
         if (message.optInt("type", -1) == 12 && videoSettings != null) videoSettings.receive(message);
         if (message.optInt("type", -1) == 5) {
             JSONObject service = message.optJSONObject("service_status");
@@ -73,7 +73,7 @@ final class BackgroundSession implements NativeSession.Listener {
         if (info != null) {
             platform = info.optString("platform", "");
             JSONArray values = info.optJSONArray("displays"); if (values != null) displays = values;
-            if (videoSettings != null) videoSettings.setSupported(info.optBoolean("supports_video_settings", false));
+            if (videoSettings != null) videoSettings.setSupported(info.optBoolean("supports_video_settings", false), info.optBoolean("supports_high_frame_rate", false));
         }
     }
     @Override public void videoSize(int w, int h) {

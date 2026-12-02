@@ -43,10 +43,11 @@ GuiRuntime::GuiRuntime()
 #endif
             const bool keys_released =
                 keyboard_.ReleaseRemotePressedKeys(id, "input_queue_reset");
+            const bool touch_released = devices_.ReleaseTouch(id);
             const bool mouse_released = devices_.ReleaseRemoteMouseButtons(id);
             std::lock_guard lock(remote_pointer_input_mutex_);
             last_remote_pointer_input_time_.erase(id);
-            return keys_released && mouse_released ? InputOutcome::applied
+            return keys_released && mouse_released && touch_released ? InputOutcome::applied
                                                    : InputOutcome::failed;
           },
           [](const std::string& id, int64_t queued_ms, int64_t execution_ms,
@@ -84,7 +85,7 @@ GuiRuntime::~GuiRuntime() {
   RestoreHostDisplayResolutions(true);
 }
 
-void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) {
+void GuiRuntime::SendRemoteInput(RemoteAction action, float wheel_delta) {
   const bool mouse = action.type == ControlType::mouse;
   const bool mouse_move = mouse && action.m.flag == MouseFlag::move;
   if (!mouse && action.type != ControlType::keyboard &&
@@ -112,7 +113,11 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
     return;
   const bool wheel = mouse && (action.m.flag == MouseFlag::wheel_vertical ||
                                action.m.flag == MouseFlag::wheel_horizontal);
+  if (mouse && !wheel) action.pointer_sequence = ++pointer_sequence_;
   auto message = wheel ? std::string{} : action.to_json();
+  const bool swap_macos_ctrl_cmd =
+      MacosModifierSwap::kSupported && !mouse && config_center_ &&
+      config_center_->IsSwapMacosCtrlCmd();
   for (const auto& [id, props] : remote_sessions_) {
     if ((!group && id != target_id) || !available(props)) continue;
     if (wheel) {
@@ -123,31 +128,55 @@ void GuiRuntime::SendRemoteInput(const RemoteAction& action, float wheel_delta) 
       scaled.type = ControlType::mouse;
       scaled.m = action.m;
       scaled.m.s = steps;
+#ifdef _WIN32
+      if (action.m.flag == MouseFlag::wheel_horizontal) {
+        std::lock_guard version_lock(props->remote_version_mutex_);
+        // winit negates WM_MOUSEHWHEEL. Windows injection expects the native sign.
+        if (props->remote_platform_ == HostPlatform::Windows) {
+          scaled.m.s = -steps;
+        }
+      }
+#endif
       message = scaled.to_json();
     }
+    std::string remapped_message;
+    if (MacosModifierSwap::kSupported && !mouse) {
+      RemoteAction remapped = action;
+      bool changed;
+      {
+        std::lock_guard version_lock(props->remote_version_mutex_);
+        changed = props->modifier_swap_.Apply(remapped,
+            swap_macos_ctrl_cmd && props->remote_platform_ == HostPlatform::MacOS);
+      }
+      if (changed) remapped_message = remapped.to_json();
+    }
+    const std::string& payload =
+        remapped_message.empty() ? message : remapped_message;
     if (mouse) {
       std::lock_guard cursor_lock(props->remote_cursor_state_mutex_);
       props->cursor_presentation_.NoteInput(SDL_GetTicks());
     }
-    // Reuse exactly the leader's mapped coordinates and key metadata. Neither
-    // gallery filters nor the follower's preview dimensions affect input.
-    // Move updates supersede old positions and must not wait for KCP retries.
-    // Use the negotiated unreliable stream; clicks and wheel events remain
-    // on the reliable mouse stream, with their own absolute coordinates.
+    // Keep Shift transitions, clicks and wheel gestures in the same reliable
+    // order. The receiver dispatches input by action type. Hover stays lossy.
     const int result = mouse_move
-        ? MiniRtcSendDataFrame(props->peer_, message.data(), message.size(),
+        ? MiniRtcSendDataFrame(props->peer_, payload.data(), payload.size(),
                         props->data_label_.c_str())
         : MiniRtcSendReliableDataFrame(
-              props->peer_, message.data(), message.size(),
-              mouse ? props->mouse_label_.c_str() : props->keyboard_label_.c_str());
+              props->peer_, payload.data(), payload.size(),
+              props->keyboard_label_.c_str());
     if (result != 0) LOG_WARN("Send remote input failed, ret={}", result);
   }
 }
 
-bool GuiRuntime::PrepareSharedGuiIdentity(bool import_existing) {
+bool GuiRuntime::PrepareSharedGuiIdentity(bool import_existing,
+                                         std::string* error_out) {
+  if (error_out) error_out->clear();
 #ifdef _WIN32
   if (!SupportsServiceAutostart() || shared_identity_) return true;
-  if (!import_existing && settings_.Save() != 0) return false;
+  if (!import_existing && settings_.Save() != 0) {
+    if (error_out) *error_out = "Cannot save local settings";
+    return false;
+  }
   if (peer_) {
     CloseConnectionPeer();
     WaitForSessionCleanup();
@@ -157,14 +186,35 @@ bool GuiRuntime::PrepareSharedGuiIdentity(bool import_existing) {
       path_manager_->GetCachePath(), path_manager_->GetConfigPath() / "trusted-devices",
       config_center_->ExportSharedHostConfig(), error)) {
     LOG_ERROR("Cannot prepare persistent host: {}", error);
+    if (error_out) *error_out = error;
     return false;
   }
-  auto identity = SharedHostIdentity::AttachGui(path_manager_->GetCachePath(),
-      path_manager_->GetConfigPath() / "trusted-devices", import_existing, error);
-  if (!identity ||
-      (import_existing && config_center_->ApplySharedHostConfig(identity->HostConfig()) != 0)) {
-    LOG_ERROR("Cannot load the machine identity: {}", error);
-    return false;
+  const auto cache = path_manager_->GetCachePath();
+  const auto trusted = path_manager_->GetConfigPath() / "trusted-devices";
+  std::unique_ptr<SharedHostIdentity> identity;
+  constexpr unsigned max_retries = 3;
+  for (unsigned attempt = 0;; ++attempt) {
+    bool retryable = false;
+    if (!identity) {
+      identity = SharedHostIdentity::AttachGui(cache, trusted, import_existing,
+                                              error, retryable);
+    }
+    if (identity) {
+      if (!import_existing ||
+          config_center_->ApplySharedHostConfig(identity->HostConfig(), &retryable) == 0) {
+        break;
+      }
+      error = retryable ? "Cannot save shared host configuration"
+                        : "Invalid shared host configuration";
+    }
+    if (!retryable || !import_existing || attempt == max_retries) {
+      LOG_ERROR("Cannot load the machine identity: {}", error);
+      if (error_out) *error_out = error;
+      return false;
+    }
+    // Keep the GUI attached while retrying a config save. A process restart
+    // would lose both the claim and the retry budget.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250u << attempt));
   }
   shared_identity_ = std::move(identity);
   managed_host_frontend_ = true;
@@ -206,7 +256,7 @@ int GuiRuntime::CreateConnectionPeer() {
   if (connection_peer_cleanup_.valid()) return 0;
   {
     std::unique_lock lock(remote_sessions_mutex_);
-    peer_events_ = std::make_shared<PeerEventHandler>(*this);
+    peer_events_ = std::make_shared<PeerEventHandler>(*this, unattended_host_ ? nullptr : thumbnail_);
   }
   params_.use_cfg_file = false;
 
@@ -311,14 +361,13 @@ int GuiRuntime::CreateConnectionPeer() {
   // MiniRTC selects the available hardware backend and falls back to software.
   params_.hardware_acceleration = true;
 #if defined(_WIN32) || (defined(__linux__) && !defined(__OHOS__)) || defined(__APPLE__)
-  // Windows and Linux retain pooled CPU NV12 frames or CUDA device frames;
-  // macOS retains VideoToolbox CVPixelBuffers for direct Metal sampling. All
-  // platforms fall back to a packed CPU copy when native upload is unavailable.
+  // Retain decoder textures or pooled planes for presentation. Snapshots and
+  // renderers without native interop can still request packed CPU NV12.
   params_.native_video_output = true;
 #else
   params_.native_video_output = false;
 #endif
-  preferred_video_codec_ = config_center_->GetVideoEncodeFormat();
+  preferred_video_codec_ = config_center_->GetPreferredVideoCodec();
   params_.turn_mode = static_cast<MiniRtcTurnMode>(config_center_->GetTurnMode());
   params_.direct_start_bitrate_bps = config_center_->GetDirectStartBitrateBps();
   params_.relay_start_bitrate_bps = config_center_->GetRelayStartBitrateBps();
@@ -336,8 +385,6 @@ int GuiRuntime::CreateConnectionPeer() {
   params_.on_receive_video_buffer = nullptr;
   params_.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
   params_.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
-
-  params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
 
   params_.on_signal_status = PeerEventHandler::OnSignalStatus;
   params_.on_signal_message = PeerEventHandler::OnSignalMessage;
@@ -380,10 +427,7 @@ int GuiRuntime::CreateConnectionPeer() {
       local_host_->Send({{"op", "hello"},
           {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
           {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
-      // Outgoing viewer/direct sessions still register their native streams
-      // from the user's local display metadata; this does not start capture.
-      devices_.EnsureCaptureReady();
-      LOG_INFO("GUI attached to persistent host; no second signaling login");
+      LOG_INFO("GUI waiting for persistent host status");
       return 0;
     }
 #endif
@@ -413,13 +457,35 @@ void GuiRuntime::ReloadRecentConnections() {
 
   recent_connection_ids_.clear();
   for (const auto &conn : recent_connections_) {
-    if (conn.second.lan.address.empty())
+    if (conn.second.controller_id.empty() && conn.second.lan.address.empty())
       recent_connection_ids_.push_back(conn.first);
   }
   need_to_send_recent_connections_ = true;
 }
 
+void GuiRuntime::QueueIncomingHistory(const IncomingHistory& history) {
+  // Called under connection_status_mutex_. Several simultaneous LAN sessions
+  // can originate from one IP address. Only the latest admission owns its row.
+  auto& pending = pending_controller_history_[{history.store, history.record.remote_id}];
+  if (pending.generation <= history.generation) pending = history;
+}
+
+void GuiRuntime::FlushIncomingHistory() {
+  decltype(pending_controller_history_) pending;
+  {
+    std::unique_lock lock(connection_status_mutex_);
+    pending.swap(pending_controller_history_);
+  }
+  for (const auto& [_, history] : pending) {
+    if (history.store->SaveIncomingConnection(history.record, history.generation) != 0)
+      LOG_ERROR("Failed to save incoming connection");
+    else if (history.store == thumbnail_)
+      reload_recent_connections_ = true;
+  }
+}
+
 void GuiRuntime::HandleRecentConnections() {
+  FlushIncomingHistory();
   if (thumbnail_ && session_cleanup_tasks_.empty()) {
     std::vector<std::shared_ptr<RemoteSession>> sessions;
     {
@@ -443,10 +509,10 @@ void GuiRuntime::HandleRecentConnections() {
       const auto direct = props->lan_session_;
       const Thumbnail::LanTarget target =
           direct ? Thumbnail::LanTarget{direct->target.address,
-                                        direct->target.port}
+                                        direct->target.port,
+                                        direct->channel->peer_fingerprint}
                  : Thumbnail::LanTarget{};
-      const auto record_id =
-          direct ? Thumbnail::LanRecordId(target.address, target.port) : props->remote_id_;
+      const auto& record_id = props->DeviceRecordId();
       if (props->history_store_ && props->history_store_->SaveToThumbnail(
               nullptr, 0, 0, record_id, host_name,
               props->remember_password_ ? props->remote_password_ : "",

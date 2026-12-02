@@ -20,6 +20,7 @@ typedef struct _XImage XImage;
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -35,6 +36,7 @@ class ScreenCapturerX11 : public ScreenCapturer {
 
  public:
   int Init(const int fps, cb_desktop_data cb) override;
+  void SetCaptureFrameRate(int fps) override;
   int Destroy() override;
   int Start(bool show_cursor) override;
   int Stop() override;
@@ -48,13 +50,15 @@ class ScreenCapturerX11 : public ScreenCapturer {
   std::vector<DisplayInfo> GetDisplayInfoList() override;
 
   using AcceptLayout = std::function<bool(const std::vector<DisplayInfo>&)>;
-  bool RefreshDisplays(const AcceptLayout& accept = {});
+  bool RefreshDisplays(const AcceptLayout& accept = {}, bool probe_outputs = false);
+  static uint64_t DisplayGeneration() { return display_generation_.load(); }
   void SetVideoWanted(bool wanted);
 
  private:
   void CaptureLoop();
   void Wake();
   void OnFrame();
+  XImage* ReadImage(int& x11_error);
   void DrawCursor(XImage* image, int x, int y);
   bool ProbeCapture();
   bool ConsumeDisplayEvents();
@@ -77,7 +81,7 @@ class ScreenCapturerX11 : public ScreenCapturer {
   std::atomic<int> monitor_index_{0};
   int initial_monitor_index_ = 0;
   std::atomic<bool> show_cursor_{true};
-  int fps_ = 60;
+  std::atomic<int> fps_{60};
   cb_desktop_data callback_;
   std::vector<DisplayInfo> display_info_list_;
   std::mutex display_info_mutex_;
@@ -85,11 +89,15 @@ class ScreenCapturerX11 : public ScreenCapturer {
   bool displays_need_refresh_ = false;
   bool root_fallback_ = false;
   std::chrono::steady_clock::time_point next_display_refresh_{};
+  std::chrono::steady_clock::time_point next_recovery_probe_{};
   std::chrono::steady_clock::time_point next_capture_error_log_{};
   bool use_abgr_to_nv12_ = false;
+  inline static std::atomic<uint64_t> display_generation_{0};
+  struct SharedImage;
+  std::unique_ptr<SharedImage> shared_image_;
+  bool shm_available_ = false;
 
-  std::vector<uint8_t> y_plane_;
-  std::vector<uint8_t> uv_plane_;
+  std::vector<uint8_t> nv12_;
 };
 }  // namespace crossdesk
 #endif

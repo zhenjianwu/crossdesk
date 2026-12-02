@@ -545,6 +545,7 @@ bool PlatformMouseController::InitWaylandPortal() {
       [this](const SharedWaylandPortalSessionInfo& shared_session) {
         dbus_connection_ = shared_session.connection;
         wayland_session_handle_ = shared_session.session_handle;
+        wayland_touch_granted_ = shared_session.touch_granted;
         wayland_absolute_stream_id_ = shared_session.stream_id;
         wayland_portal_space_width_ = shared_session.width;
         wayland_portal_space_height_ = shared_session.height;
@@ -874,6 +875,7 @@ bool PlatformMouseController::InitWaylandPortal() {
 }
 
 void PlatformMouseController::CleanupWaylandPortal() {
+  wayland_touch_granted_ = false;
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   if (using_shared_wayland_session_) {
     DBusConnection* close_connection = nullptr;
@@ -910,15 +912,21 @@ void PlatformMouseController::CleanupWaylandPortal() {
   using_shared_wayland_session_ = false;
 }
 
-int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
-                                             int display_index) {
+int PlatformMouseController::SendWaylandMouseCommand(const Mouse& mouse, int display_index,
+                                                    bool require_absolute) {
 #if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
   if (!dbus_connection_ || wayland_session_handle_.empty()) {
     return -1;
   }
 
-  switch (remote_action.m.flag) {
+  switch (mouse.flag) {
     case MouseFlag::move: {
+      if (mouse.relative) {
+        if (!NotifyWaylandPointerMotion(mouse.dx, mouse.dy)) return -1;
+        // The last absolute position no longer describes the portal cursor.
+        last_display_index_ = -1;
+        return 0;
+      }
       if (display_index < 0 ||
           display_index >= static_cast<int>(display_info_list_.size())) {
         LOG_ERROR("Invalid display index for Wayland mouse move: {}",
@@ -945,15 +953,17 @@ int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
       }
 
       const DisplayInfo& display_info = display_info_list_[display_index];
-      const int width = std::max(display_info.width, 1);
-      const int height = std::max(display_info.height, 1);
+      const int width = display_info.width;
+      const int height = display_info.height;
+      if (width <= 1 || height <= 1 || !std::isfinite(mouse.x) ||
+          !std::isfinite(mouse.y)) return -2;
 
       const double norm_x =
-          std::clamp(static_cast<double>(remote_action.m.x), 0.0, 1.0);
+          std::clamp(static_cast<double>(mouse.x), 0.0, 1.0);
       const double norm_y =
-          std::clamp(static_cast<double>(remote_action.m.y), 0.0, 1.0);
+          std::clamp(static_cast<double>(mouse.y), 0.0, 1.0);
 
-      if (last_display_index_ == display_index &&
+      if (!require_absolute && last_display_index_ == display_index &&
           std::abs(norm_x - last_norm_x_) < 1e-6 &&
           std::abs(norm_y - last_norm_y_) < 1e-6) {
         return 0;
@@ -987,7 +997,7 @@ int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
       };
 
       auto try_relative_fallback = [&]() -> bool {
-        if (!can_use_relative) {
+        if (require_absolute || !can_use_relative) {
           return false;
         }
         if (std::abs(rel_dx) < 1e-6 && std::abs(rel_dy) < 1e-6) {
@@ -1068,21 +1078,21 @@ int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
       }
       break;
     case MouseFlag::wheel_vertical: {
-      if (remote_action.m.s == 0) {
+      if (mouse.s == 0) {
         return 0;
       }
       if (!NotifyWaylandPointerAxisDiscrete(kPointerAxisVertical,
-                                            remote_action.m.s)) {
+                                            mouse.s)) {
         return -3;
       }
       break;
     }
     case MouseFlag::wheel_horizontal: {
-      if (remote_action.m.s == 0) {
+      if (mouse.s == 0) {
         return 0;
       }
       if (!NotifyWaylandPointerAxisDiscrete(kPointerAxisHorizontal,
-                                            remote_action.m.s)) {
+                                            mouse.s)) {
         return -3;
       }
       break;
@@ -1091,7 +1101,8 @@ int PlatformMouseController::SendWaylandMouseCommand(RemoteAction remote_action,
 
   return 0;
 #else
-  (void)remote_action;
+  (void)mouse;
+  (void)require_absolute;
   (void)display_index;
   return -1;
 #endif
@@ -1111,6 +1122,41 @@ bool PlatformMouseController::NotifyWaylandPointerMotion(double dx, double dy) {
 #else
   (void)dx;
   (void)dy;
+  return false;
+#endif
+}
+
+bool PlatformMouseController::InjectWaylandTouch(const std::vector<TouchContact>& frame,
+                                                const DisplayInfo& display) {
+#if defined(CROSSDESK_HAS_WAYLAND_CAPTURER) && CROSSDESK_HAS_WAYLAND_CAPTURER
+  if (!wayland_touch_granted_ || !using_shared_wayland_session_ ||
+      reinterpret_cast<uintptr_t>(display.handle) != wayland_absolute_stream_id_) return false;
+  const int width = wayland_portal_space_width_ > 0 ? wayland_portal_space_width_ : display.width;
+  const int height = wayland_portal_space_height_ > 0 ? wayland_portal_space_height_ : display.height;
+  for (const auto& p : frame) {
+    if (p.phase == TouchPhase::stationary) continue;
+    const uint32_t slot = p.id, bit = 1u << slot;
+    const bool ending = p.phase == TouchPhase::up || p.phase == TouchPhase::cancel;
+    if (p.phase != TouchPhase::down && !(touch_slots_ & bit)) continue;
+    const char* method = ending ? "NotifyTouchUp" :
+        p.phase == TouchPhase::down ? "NotifyTouchDown" : "NotifyTouchMotion";
+    if (!SendWaylandPortalVoidCall(method, [&](DBusMessageIter* iter) {
+      const char* session = wayland_session_handle_.c_str();
+      dbus_message_iter_append_basic(iter, DBUS_TYPE_OBJECT_PATH, &session);
+      AppendEmptyOptionsDict(iter);
+      if (!ending) dbus_message_iter_append_basic(iter, DBUS_TYPE_UINT32, &wayland_absolute_stream_id_);
+      dbus_message_iter_append_basic(iter, DBUS_TYPE_UINT32, &slot);
+      if (!ending) {
+        const double x = p.x * (width - 1);
+        const double y = p.y * (height - 1);
+        dbus_message_iter_append_basic(iter, DBUS_TYPE_DOUBLE, &x);
+        dbus_message_iter_append_basic(iter, DBUS_TYPE_DOUBLE, &y);
+      }
+    })) return false;
+    if (ending) touch_slots_ &= ~bit; else touch_slots_ |= bit;
+  }
+  return true;
+#else
   return false;
 #endif
 }

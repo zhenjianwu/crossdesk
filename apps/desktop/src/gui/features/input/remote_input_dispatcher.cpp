@@ -19,7 +19,8 @@ RemoteInputDispatcher::RemoteInputDispatcher(Apply apply, Release release,
 RemoteInputDispatcher::~RemoteInputDispatcher() { Stop(); }
 
 bool RemoteInputDispatcher::Accepts(const RemoteAction& action) {
-  return action.type == ControlType::mouse ||
+  return action.type == ControlType::touch_frame ||
+         action.type == ControlType::mouse ||
          action.type == ControlType::keyboard ||
          action.type == ControlType::keyboard_state ||
          action.type == ControlType::text_input ||
@@ -44,11 +45,35 @@ RemoteInputDispatcher::Result RemoteInputDispatcher::Push(
   if (!Accepts(action)) return Result::rejected;
   std::lock_guard lock(mutex_);
   if (stopping_ || !connected_.count(id)) return Result::rejected;
-  if (!completion && IsMove(action) && !pending_.empty()) {
+  if (action.type == ControlType::mouse && action.pointer_sequence) {
+    auto& latest = last_pointer_sequence_[id];
+    // Reliable button edges must run even if a later hover arrived first.
+    if (IsMove(action) && action.pointer_sequence <= latest) return Result::rejected;
+    latest = std::max(latest, action.pointer_sequence);
+  }
+  // An absolute position supersedes an earlier position. Each relative delta
+  // contributes to the movement and must be delivered in order.
+  if (!completion && IsMove(action) && !action.m.relative && !pending_.empty()) {
     auto& last = pending_.back();
-    if (!last.completion && last.id == id && last.IsInput() && IsMove(*last.action)) {
+    if (!last.completion && last.id == id && last.IsInput() &&
+        IsMove(*last.action) && !last.action->m.relative) {
       last.action = action;
       last.queued_at = Clock::now();
+      return Result::coalesced;
+    }
+  }
+  // Replace only a matching set of moves. A finger entering or leaving the
+  // surface must be delivered in order even if the native injector is busy.
+  if (!completion && action.type == ControlType::touch_frame && !action.contacts.empty() &&
+      !pending_.empty()) {
+    auto& tail = pending_.back();
+    if (tail.IsInput() && !tail.completion && tail.id == id &&
+        tail.action->type == ControlType::touch_frame && tail.action->touch_display == action.touch_display &&
+        std::equal(action.contacts.begin(), action.contacts.end(),
+                   tail.action->contacts.begin(), tail.action->contacts.end(), [](const auto& a, const auto& b) {
+                     return a.id == b.id && a.phase == TouchPhase::move && b.phase == TouchPhase::move;
+                   })) {
+      tail.action = action;
       return Result::coalesced;
     }
   }
@@ -65,6 +90,7 @@ RemoteInputDispatcher::Result RemoteInputDispatcher::Push(
 void RemoteInputDispatcher::Disconnect(const std::string& id) {
   std::lock_guard lock(mutex_);
   if (stopping_ || !connected_.erase(id)) return;
+  last_pointer_sequence_.erase(id);
   QueueReleaseLocked(id);
   if (connected_.empty() && reset_display_) {
     RemoveResetsLocked();
@@ -318,7 +344,9 @@ void RemoteInputDispatcher::Run() {
       if (threw && connected_.count(item.id)) {
         QueueReleaseLocked(item.id);
       } else if (outcome == InputOutcome::failed) {
-        if (const unsigned mask = MouseUpMask(*item.action))
+        if (item.action->type == ControlType::touch_frame)
+          QueueReleaseLocked(item.id);
+        else if (const unsigned mask = MouseUpMask(*item.action))
           QueueMouseReleaseLocked(item.id, mask);
       }
     }

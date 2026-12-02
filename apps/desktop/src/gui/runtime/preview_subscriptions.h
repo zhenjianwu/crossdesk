@@ -36,7 +36,24 @@ public:
     auto &state = states_[id];
     if (state.request.fps != request.fps) state.next.clear();
     state.request = request;
+    if (request.fps > 0) frame_rates_[id] = request.frame_rate;
     return true;
+  }
+  void SetVideoFrameRate(const std::string& id, int fps) {
+    std::lock_guard lock(mutex_);
+    frame_rates_[id] = fps;
+  }
+  // Share the highest interactive request. Legacy controllers expect 60 FPS.
+  int CaptureFrameRate(const std::vector<std::string>& connected) {
+    std::lock_guard lock(mutex_);
+    int highest = 30;
+    for (const auto& id : connected) {
+      const auto preview = states_.find(id);
+      if (preview != states_.end() && preview->second.request.fps < 60) continue;
+      const auto rate = frame_rates_.find(id);
+      highest = std::max(highest, rate == frame_rates_.end() ? 60 : rate->second);
+    }
+    return highest;
   }
   bool WantsVideo(const std::vector<std::string>& connected) {
     std::lock_guard lock(mutex_);
@@ -57,7 +74,7 @@ public:
     // paused input reaches its cheap send gate without dividing by zero here.
     if (!state.request.fps)
       return true;
-    // Interactive streams use the encoder's own 30/60 FPS cadence. A second
+    // Interactive streams use the encoder's own cadence. A second
     // time gate here can drop valid frames because capture timing varies.
     if (state.request.fps == 60)
       return true;
@@ -79,6 +96,7 @@ public:
   void Remove(const std::string &id) {
     std::lock_guard lock(mutex_);
     states_.erase(id);
+    frame_rates_.erase(id);
   }
 
 private:
@@ -89,6 +107,7 @@ private:
   };
   std::mutex mutex_;
   std::unordered_map<std::string, State> states_;
+  std::unordered_map<std::string, int> frame_rates_;
 };
 } // namespace crossdesk
 

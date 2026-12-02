@@ -23,6 +23,7 @@
 #include <remote_action.h>
 #include <stream_names.h>
 #include "minirtc.h"
+#include "../../../../libs/controller/include/mobile_game_input.h"
 #include "../../../../libs/controller/include/mobile_device_trust.h"
 #include "../../../../libs/controller/include/mobile_direct_connection.h"
 #include "../../../../libs/controller/include/history_server_endpoint.h"
@@ -78,6 +79,17 @@ struct PresenceRequest {
 };
 
 struct RTCState {
+  crossdesk::mobile_controller::GameInput game;
+  crossdesk::mobile_controller::GamePointer game_pointer;
+  void GameEvent(crossdesk::mobile_controller::GameControl control, float x = 0,
+                 float y = 0, int binding = 0) {
+    game.Update(control, x, y, binding, game_pointer, [this](const RemoteAction& action) {
+      if (!controller_peer) return;
+      const auto bytes = action.to_json();
+      MiniRtcSendReliableDataFrame(controller_peer, bytes.data(), bytes.size(),
+                                   action.type == ControlType::mouse ? kMouseStream : kKeyboardStream);
+    });
+  }
   DirectConnection direct;
   std::unique_ptr<DeviceTrustIdentity> trust;
   MiniRtcPeerPtr *identity_peer = nullptr;
@@ -97,7 +109,8 @@ struct RTCState {
   std::string pending_remote_id;
   std::vector<crossdesk::DisplayResolutionPreference> preferred_display_resolutions;
   uint64_t pending_controller_generation = 0;
-  std::string pending_password;
+  std::string pending_password, expected_host_key;
+  bool using_saved_password = false;
   std::string transmission_id;
   std::string log_path;
   std::unordered_map<uint32_t, IncomingFile> incoming_files;
@@ -369,6 +382,10 @@ void DispatchMain(dispatch_block_t block) {
 - (void)handleConnectionState:(CrossDeskConnectionState)state
                       remoteID:(const std::string &)remoteID
                     generation:(uint64_t)generation;
+- (void)handleConnectionState:(CrossDeskConnectionState)state
+                     remoteID:(const std::string &)remoteID
+                   generation:(uint64_t)generation
+                       detail:(NSString *)detail;
 - (BOOL)isControllerGenerationActive:(uint64_t)generation;
 - (BOOL)isControllerGenerationCurrent:(uint64_t)generation;
 - (void)handleVideoFrame:(const MiniRtcVideoFrame *)frame
@@ -550,13 +567,22 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   std::atomic<uint64_t> _networkingGeneration;
 }
 
++ (NSString *)gameLayout:(NSString *)request {
+  return [NSString stringWithUTF8String:crossdesk::mobile_controller::UpdateGameLayout(request.UTF8String ?: "").c_str()];
+}
+
 + (NSString *)historyEndpoint:(NSString *)host port:(NSInteger)port {
   const auto endpoint = crossdesk::HistoryServerEndpoint(host.UTF8String ?: "", static_cast<int>(port));
   return [NSString stringWithUTF8String:endpoint.c_str()];
 }
 
++ (BOOL)isDomainEndpoint:(NSString *)input {
+  return DirectConnection::IsDomain(
+      std::string(input.UTF8String ?: "", [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding]));
+}
 + (nullable NSString *)directEndpoint:(NSString *)input {
-  const auto endpoint = DirectConnection::Endpoint(input.UTF8String ?: "");
+  const auto endpoint = DirectConnection::Endpoint(
+      std::string(input.UTF8String ?: "", [input lengthOfBytesUsingEncoding:NSUTF8StringEncoding]));
   return endpoint.empty() ? nil : [NSString stringWithUTF8String:endpoint.c_str()];
 }
 
@@ -774,7 +800,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                           frameRate:(NSInteger)frameRate
                          preference:(NSInteger)preference
                           requestID:(uint32_t)requestID {
-  if (quality < 0 || quality > 2 || (frameRate != 30 && frameRate != 60) ||
+  if (quality < 0 || quality > 2 || !crossdesk::IsVideoFrameRate(frameRate) ||
       preference < 0 || preference > 2) return;
   const uint64_t generation = _activeControllerGeneration.load();
   dispatch_async(_rtcQueue, ^{
@@ -881,8 +907,11 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   });
 }
 
-- (void)connectToRemoteID:(NSString *)remoteID password:(NSString *)password
-      displayResolutions:(NSData *)displayResolutions {
+- (void)connectToRemoteID:(NSString *)remoteID
+                 password:(NSString *)password
+              expectedKey:(NSString *)expectedKey
+                    saved:(BOOL)saved
+       displayResolutions:(NSData *)displayResolutions {
   std::vector<crossdesk::DisplayResolutionPreference> preferences;
   if (displayResolutions.length > 0 && displayResolutions.length <= 65536) {
     const auto *bytes = static_cast<const char *>(displayResolutions.bytes);
@@ -911,6 +940,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     self->_state->preferred_display_resolutions = preferences;
     self->_state->pending_controller_generation = generation;
     self->_state->pending_password = password_value;
+    self->_state->expected_host_key = expectedKey.UTF8String ?: "";
+    self->_state->using_saved_password = saved;
     [self destroyControllerPeer];
     if (identifier.find(':') != std::string::npos ||
         (self->_state->identity_ready && !self->_state->identity_base.empty())) {
@@ -926,6 +957,14 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     self->_state->pending_remote_id.clear();
     self->_state->pending_password.clear();
     [self destroyControllerPeer];
+  });
+}
+
+- (void)verifySignaling {
+  dispatch_async(_rtcQueue, ^{
+    if (self->_state->identity_peer) MiniRtcVerifySignal(self->_state->identity_peer);
+    if (self->_state->controller_peer && self->_state->pending_remote_id.find(':') == std::string::npos)
+      MiniRtcVerifySignal(self->_state->controller_peer);
   });
 }
 
@@ -957,6 +996,29 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   });
 }
 
+- (void)gameControl:(NSInteger)control x:(float)x y:(float)y binding:(NSInteger)binding
+           pointerX:(float)pointerX pointerY:(float)pointerY {
+  const auto generation = _activeControllerGeneration.load();
+  dispatch_async(_rtcQueue, ^{
+    if (![self isControllerGenerationActive:generation]) return;
+    const auto input = static_cast<crossdesk::mobile_controller::GameControl>(control);
+    self->_state->game_pointer.x = pointerX;
+    self->_state->game_pointer.y = pointerY;
+    self->_state->GameEvent(input, x, y, static_cast<int>(binding));
+  });
+}
+
+- (void)sendTouchContacts:(NSArray<NSArray<NSNumber *> *> *)contacts display:(NSInteger)display {
+  RemoteAction frame{};
+  frame.type = ControlType::touch_frame;
+  frame.touch_display = static_cast<int>(display);
+  for (NSArray<NSNumber *> *point in contacts) {
+    frame.contacts.push_back({point[0].intValue, static_cast<crossdesk::TouchPhase>(point[1].intValue),
+                              point[2].floatValue, point[3].floatValue});
+  }
+  [self sendMessage:frame.to_json() reliable:YES stream:kMouseStream];
+}
+
 - (void)sendPointerAtX:(float)x
                      y:(float)y
                 action:(CrossDeskPointerAction)action {
@@ -980,7 +1042,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   const NSInteger raw_delta = vertical ? deltaY : deltaX;
   if (raw_delta == 0) return;
   const int flag = vertical ? 7 : 8;
-  const int wheel = raw_delta > 0 ? 1 : -1;
+  const int wheel = static_cast<int>(std::clamp<NSInteger>(raw_delta, -120, 120));
   const std::string message = MouseJSON(x, y, wheel, flag);
   [self sendMessage:message reliable:YES stream:kMouseStream];
 }
@@ -1317,18 +1379,23 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     __weak CrossDeskRTCBridge *owner = self;
     const auto endpoint = _state->pending_remote_id;
     dispatch_queue_t queue = _rtcQueue;
-    auto notify = [owner, queue, endpoint, generation](MiniRtcConnectionStatus status) {
+    auto notify = [owner, queue, endpoint, generation](MiniRtcConnectionStatus status,
+                                                       const std::string &detail) {
+      NSString *info = [NSString stringWithUTF8String:detail.c_str()];
       const std::string remote = endpoint;
       const uint64_t attempt = generation;
       __weak CrossDeskRTCBridge *bridge = owner;
       dispatch_async(queue, ^{
         [bridge handleConnectionState:static_cast<CrossDeskConnectionState>(status)
-                            remoteID:remote generation:attempt];
+                             remoteID:remote
+                           generation:attempt
+                               detail:info];
       });
     };
-    if (!_state->trust || !_state->direct.Start(_state->controller_peer, endpoint,
-                                                _state->pending_password, notify))
-      notify(MiniRtcConnectionFailed);
+    if (!_state->trust ||
+        !_state->direct.Start(_state->controller_peer, endpoint, _state->pending_password,
+                              _state->expected_host_key, _state->using_saved_password, notify))
+      notify(MiniRtcConnectionFailed, {});
     _state->pending_password.clear();
     return;
   }
@@ -1359,6 +1426,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 }
 
 - (void)destroyControllerPeer {
+  _state->GameEvent(crossdesk::mobile_controller::GameControl::reset);
+  _state->game_pointer = {};
   _activeControllerGeneration.store(0);
   if (_state->controller_peer) {
     _state->direct.Stop();
@@ -1461,7 +1530,8 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                  generation:(uint64_t)generation {
   // Twenty 8 KiB bodies may expand substantially when JSON-escaped.
   constexpr size_t kMaxSignalMessageSize = 1024 * 1024;
-  if (role != PeerRole::Identity || generation != _identityGeneration.load() ||
+  if ((role == PeerRole::Identity && generation != _identityGeneration.load()) ||
+      (role == PeerRole::Controller && ![self isControllerGenerationActive:generation]) ||
       !message || size == 0 ||
       size > kMaxSignalMessageSize) {
     return;
@@ -1478,6 +1548,22 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
   NSDictionary *object = static_cast<NSDictionary *>(decoded);
   NSString *type = object[@"type"];
   if (![type isKindOfClass:NSString.class]) return;
+
+  if (role == PeerRole::Controller) {
+    NSString *remote = object[@"transmission_id"];
+    NSString *status = nil;
+    if ([type isEqualToString:@"join_delivery"]) status = object[@"status"];
+    if ([type isEqualToString:@"user_join_transmission"] &&
+        [object[@"error_code"] isEqual:@"REMOTE_UNRESPONSIVE"]) status = @"unresponsive";
+    if ([remote isKindOfClass:NSString.class] && [status isKindOfClass:NSString.class]) {
+      DispatchMain(^{
+        if ([self isControllerGenerationActive:generation] &&
+            [self.delegate respondsToSelector:@selector(rtcBridge:joinDelivery:remoteID:)])
+          [self.delegate rtcBridge:self joinDelivery:status remoteID:remote];
+      });
+    }
+    return;
+  }
 
   if ([type isEqualToString:@"announcements"] ||
       [type isEqualToString:@"announcements_changed"]) {
@@ -1579,6 +1665,12 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
 - (void)handleConnectionState:(CrossDeskConnectionState)state
                       remoteID:(const std::string &)remoteID
                     generation:(uint64_t)generation {
+  [self handleConnectionState:state remoteID:remoteID generation:generation detail:@""];
+}
+- (void)handleConnectionState:(CrossDeskConnectionState)state
+                     remoteID:(const std::string &)remoteID
+                   generation:(uint64_t)generation
+                       detail:(NSString *)detail {
   if (![self isControllerGenerationCurrent:generation]) return;
   if (state != CrossDeskConnectionStateFailed &&
       ![self isControllerGenerationActive:generation]) return;
@@ -1628,9 +1720,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     }
     NSString *identifier = [NSString stringWithUTF8String:remote_copy.c_str()];
     id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
-    if ([delegate respondsToSelector:
-            @selector(rtcBridge:didChangeConnectionState:remoteID:)]) {
-      [delegate rtcBridge:self didChangeConnectionState:state remoteID:identifier];
+    if ([delegate respondsToSelector:@selector(rtcBridge:
+                                         didChangeConnectionState:remoteID:detail:)]) {
+      [delegate rtcBridge:self didChangeConnectionState:state remoteID:identifier detail:detail];
     }
   });
 }
@@ -1947,7 +2039,14 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
     }
     if (action.type != ControlType::host_infomation) return;
     const BOOL supports_video_settings = action.i.supports_video_settings;
+    const BOOL supports_high_frame_rate = action.i.supports_high_frame_rate;
     const BOOL supports_text_input = action.i.supports_text_input;
+    const BOOL supports_touch = action.i.supports_native_touch;
+    const BOOL supports_relative_mouse = action.i.supports_relative_mouse;
+    dispatch_async(_rtcQueue, ^{
+      if (![self isControllerGenerationActive:generation]) return;
+      self->_state->game_pointer.relative = supports_relative_mouse;
+    });
     NSString *platform = [NSString stringWithUTF8String:
         crossdesk::HostPlatformName(action.i.platform)];
     NSString *host_name = [[NSString alloc]
@@ -1980,7 +2079,7 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
       id<CrossDeskRTCBridgeDelegate> delegate = self.delegate;
       if ([delegate respondsToSelector:
               @selector(rtcBridge:didReceiveHostName:appVersion:platform:displayNames:
-                                  displaySizes:supportsVideoSettings:supportsTextInput:)]) {
+                                  displaySizes:supportsVideoSettings:supportsHighFrameRate:supportsTextInput:supportsRelativeMouse:supportsNativeTouch:)]) {
         [delegate rtcBridge:self
             didReceiveHostName:host_name ?: @""
                     appVersion:app_version ?: @""
@@ -1988,7 +2087,9 @@ MiniRtcParams MakeParams(const RTCState &state, const std::string &user_id,
                   displayNames:display_names
                   displaySizes:display_sizes
          supportsVideoSettings:supports_video_settings
-             supportsTextInput:supports_text_input];
+         supportsHighFrameRate:supports_high_frame_rate
+             supportsTextInput:supports_text_input
+         supportsRelativeMouse:supports_relative_mouse supportsNativeTouch:supports_touch];
       }
     });
     return;

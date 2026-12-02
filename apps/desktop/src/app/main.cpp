@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <utility>
 
 #ifdef _WIN32
 #include <cstdio>
@@ -110,6 +111,7 @@ bool IsServiceCliCommand(const char* arg) {
          std::strcmp(arg, "--unattended-enable") == 0 ||
          std::strcmp(arg, "--unattended-disable") == 0 ||
          std::strcmp(arg, "--unattended-status") == 0 ||
+         std::strcmp(arg, "--purge-unattended-profile") == 0 ||
          std::strcmp(arg, "--service-uninstall") == 0 ||
          std::strcmp(arg, "--service-start") == 0 ||
          std::strcmp(arg, "--service-stop") == 0 ||
@@ -183,6 +185,23 @@ int HandleServiceCliCommand(const std::string& command) {
                        : crossdesk::InstallCrossDeskService(service_path.wstring());
     std::cout << (success ? "install ok" : "install failed") << std::endl;
     return success ? 0 : 1;
+  }
+
+  if (command == "--purge-unattended-profile") {
+    crossdesk::platform::SingleInstanceGuard gui;
+    std::string error;
+    if (gui.TryAcquire(crossdesk::platform::InstanceRole::kClient, error) !=
+            crossdesk::platform::InstanceResult::kAcquired ||
+        crossdesk::SharedHostIdentity::GuiPresent() ||
+        crossdesk::QueryCrossDeskServiceRegistration(GetSiblingServiceExecutablePath().wstring()) !=
+            crossdesk::ServiceRegistrationState::not_installed) {
+      std::cerr << "Close CrossDesk and remove its service before deleting the machine profile.\n";
+      return 1;
+    }
+    const auto result = crossdesk::unattended_detail::RemovePrivateDirectory(
+        crossdesk::UnattendedDataPath());
+    if (result) std::cerr << "Could not delete the machine profile (Win32 " << result << ").\n";
+    return result == ERROR_SUCCESS ? 0 : 1;
   }
 
   if (command == "--service-uninstall") {
@@ -289,18 +308,16 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
   TryStartManagedWindowsService();
 #endif
 
-  bool enable_daemon = false;
-  if (path_manager) {
-    std::string cache_path = path_manager->GetCachePath().string();
-    crossdesk::ConfigCenter config_center(cache_path + "/config.ini");
-    enable_daemon = config_center.IsEnableDaemon();
+  // Keep the startup configuration: loading it also repairs invalid settings.
+  auto config = std::make_unique<crossdesk::ConfigCenter>(
+      (path_manager->GetCachePath() / "config.ini").string());
+  bool enable_daemon = config->IsEnableDaemon();
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
-    if (!config_center.MigrateAutostart()) {
-      crossdesk::get_logger()->warn(
-          "Could not migrate the legacy autostart entry");
-    }
-#endif
+  if (!config->MigrateAutostart()) {
+    crossdesk::get_logger()->warn(
+        "Could not migrate the legacy autostart entry");
   }
+#endif
 
 #ifdef __linux__
   // The headless supervisor owns the display and application lifetime. A
@@ -326,7 +343,7 @@ static int RunApplication(int argc, char* argv[], bool login_launch) {
     crossdesk::get_logger()->warn("Could not start daemon: {}", daemon_error);
   }
 #endif
-  crossdesk::Render render;
+  crossdesk::Render render(std::move(config));
   const int result = render.Run(login_launch);
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
   runtime_daemon.Shutdown(result != 0);
@@ -345,11 +362,10 @@ int main(int argc, char* argv[]) {
     crossdesk::platform::SingleInstanceGuard client;
     std::string reason;
     const auto acquired = client.TryAcquire(crossdesk::platform::InstanceRole::kClient, reason);
-    if (acquired == crossdesk::platform::InstanceResult::kAlreadyRunning)
-      return crossdesk::ConfigCenter::MigrateAutostartWhileRunning(config.string()) ? 0 : 1;
-    if (acquired != crossdesk::platform::InstanceResult::kAcquired) return 1;
+    if (acquired == crossdesk::platform::InstanceResult::kError) return 1;
     crossdesk::InitLogger(paths.GetLogPath().string(), "crossdesk-autostart-cli");
-    return crossdesk::ConfigCenter(config.string()).MigrateAutostart() ? 0 : 1;
+    return crossdesk::ConfigCenter::MigrateAutostartFromFile(
+        config.string(), acquired == crossdesk::platform::InstanceResult::kAlreadyRunning) ? 0 : 1;
   }
 #endif
 #ifdef __APPLE__
@@ -388,7 +404,9 @@ int main(int argc, char* argv[]) {
     CSimpleIniA config;
     config.SetUnicode(true);
     config.LoadFile((paths.GetCachePath() / "config.ini").string().c_str());
-    console.SetLanguage(static_cast<int>(config.GetLongValue("Settings", "language", 10)));
+    const auto language = config.GetLongValue(
+        "Settings", "language", crossdesk::ConfigCenter::kSystemLanguageSetting);
+    console.SetLanguage(static_cast<int>(crossdesk::ConfigCenter::LanguageFromSetting(language)));
     std::cout << console.Text("console_cli_help");
     return 0;
   }
@@ -398,8 +416,9 @@ int main(int argc, char* argv[]) {
     // Internal service entry point: never elevate an ordinary invocation into
     // a SYSTEM host, and never open the GUI or the per-user daemon here.
     if (argc != 4 || !crossdesk::IsLocalSystemProcess() ||
-        (!crossdesk::IsUnattendedEnabled() && !crossdesk::SharedHostIdentity::GuiPresent()) ||
-        !crossdesk::PrepareUnattendedDirectory(false))
+        !crossdesk::RepairUnattendedDirectory(false) ||
+        (!crossdesk::IsUnattendedEnabled() &&
+         !crossdesk::SharedHostIdentity::GuiPresent()))
       return 1;
     const std::string name(argv[2]);
     if (name.rfind("Global\\CrossDeskUnattendedStop-", 0) != 0) return 1;
@@ -415,9 +434,18 @@ int main(int argc, char* argv[]) {
     }
     // Runtime members can log during construction. Select the protected host
     // log before constructing Render, not after its logger has already opened.
-    crossdesk::InitLogger((crossdesk::UnattendedDataPath() / L"logs").string());
+    const auto log_directory = crossdesk::UnattendedLogPath();
+    if (log_directory.empty()) {
+      CloseHandle(stop);
+      return 1;
+    }
+    crossdesk::InitLogger(log_directory.string());
     crossdesk::Render render;
-    const int result = render.RunUnattended(stop);
+    // Older registered services do not provide a progress event.
+    HANDLE heartbeat = OpenEventW(EVENT_MODIFY_STATE, FALSE,
+                                  (wide_name + L".heartbeat").c_str());
+    const int result = render.RunUnattended(stop, heartbeat);
+    if (heartbeat) CloseHandle(heartbeat);
     CloseHandle(stop);
     return result;
   }

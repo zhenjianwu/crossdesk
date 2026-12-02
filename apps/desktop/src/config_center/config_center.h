@@ -17,6 +17,7 @@
 #include <optional>
 #include <utility>
 #include <string>
+#include <vector>
 
 
 namespace crossdesk {
@@ -26,10 +27,14 @@ class ConfigCenter {
   enum class LANGUAGE {
     CHINESE = 0, ENGLISH = 1, RUSSIAN = 2, TRADITIONAL_CHINESE = 3,
     JAPANESE = 4, KOREAN = 5, GERMAN = 6, FRENCH = 7, SPANISH = 8,
-    BRAZILIAN_PORTUGUESE = 9, SYSTEM = 10
+    BRAZILIAN_PORTUGUESE = 9, TURKISH = 10, HEBREW = 11, SYSTEM = 12
   };
+  // config.ini and numeric console commands reserve 10 for "follow system".
+  static constexpr int kSystemLanguageSetting = 10;
+  static LANGUAGE LanguageFromSetting(long value);
+  static int LanguageSettingValue(LANGUAGE language);
   enum class CONNECTION_MODE { DEVICE_ID = 0, DIRECT_IP = 1 };
-  using VIDEO_ENCODE_FORMAT = MiniRtcVideoCodec;
+  enum class VIDEO_ENCODE_FORMAT { H264_H265 = 0, AV1 = 1 };
   enum class TURN_MODE {
     DISABLED = 0,
     AUTO_UDP_TCP = 1,
@@ -38,7 +43,9 @@ class ConfigCenter {
   };
 
  public:
-  explicit ConfigCenter(const std::string& config_path = "config.ini");
+  enum class LoadMode { RepairFile, ReadOnly };
+  explicit ConfigCenter(const std::string& config_path = "config.ini",
+                        LoadMode mode = LoadMode::RepairFile);
   ~ConfigCenter();
 
   struct StreamWindowSize {
@@ -63,17 +70,23 @@ class ConfigCenter {
   int SetSelfHosted(bool enable_self_hosted);
 #if defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
   bool MigrateAutostart();
-  static bool MigrateAutostartWhileRunning(const std::string& config_path);
+  static bool MigrateAutostartFromFile(const std::string& config_path,
+                                       bool client_running);
 #endif
   int SetAutostart(bool enabled);
   int SetDaemon(bool enable_daemon);
   int SetPrivacyScreen(bool enable_privacy_screen);
   int SetPrivacyLocalUnlock(bool allowed);
   int SetPrivacyBlackScreen(bool enabled);
+#ifdef __APPLE__
+  int SetAutoVirtualDisplay(bool enabled);
+  bool IsAutoVirtualDisplay() const { return auto_virtual_display_.load(); }
+#endif
   int SetLockOnDisconnect(bool enabled);
   int SetTrustedDevicesOnly(bool enabled);
   int SetSaveRemotePreviews(bool enabled);
   int SetPauseVideoWhenMinimized(bool enabled);
+  int SetSwapMacosCtrlCmd(bool enabled);
   int SetInputSensitivity(const std::string& device, int mouse_percent, int wheel_percent);
   int SetStreamWindowSize(const std::string& device, StreamWindowSize size);
   int SetPortableServicePromptSuppressed(bool suppressed);
@@ -86,6 +99,7 @@ class ConfigCenter {
   CONNECTION_MODE GetConnectionMode() const;
   bool IsIpDirectEnabled() const;
   VIDEO_ENCODE_FORMAT GetVideoEncodeFormat() const;
+  MiniRtcVideoCodec GetPreferredVideoCodec() const;
   bool IsDesktopRealtimeRateControlEnabled() const { return desktop_realtime_rate_control_.load(); }
   MiniRtcDesktopEncodingMode GetDesktopEncodingMode() const {
     return IsDesktopRealtimeRateControlEnabled() ? MiniRtcDesktopEncodingMode::LowLoad
@@ -94,6 +108,12 @@ class ConfigCenter {
   TURN_MODE GetTurnMode() const;
   int GetDirectStartBitrateBps() const;
   int GetRelayStartBitrateBps() const;
+  struct StartingBitrateCorrection {
+    std::string key;
+    std::string entered;
+    int fallback_bps;
+  };
+  std::vector<StartingBitrateCorrection> TakeInvalidStartingBitrates();
   bool IsReceiverPaddingProbingDisabled() const;
   bool IsForceRelay() const;
   bool IsEnableSrtp() const;
@@ -111,6 +131,7 @@ class ConfigCenter {
   bool IsTrustedDevicesOnly() const;
   bool IsSaveRemotePreviews() const;
   bool IsPauseVideoWhenMinimized() const;
+  bool IsSwapMacosCtrlCmd() const { return swap_macos_ctrl_cmd_.load(); }
   int GetMouseSensitivityPercent() const { return mouse_sensitivity_percent_.load(); }
   int GetWheelSensitivityPercent(const std::string& device) const;
   std::optional<StreamWindowSize> GetStreamWindowSize(const std::string& device) const;
@@ -118,11 +139,11 @@ class ConfigCenter {
   std::string GetLastPresentedRelease() const;
   std::string GetFileTransferSavePath() const;
 
-  int Load();
+  int Load(LoadMode mode = LoadMode::RepairFile);
   int Save();
   // Only connection/admission preferences cross into the SYSTEM host profile.
   std::string ExportSharedHostConfig() const;
-  int ApplySharedHostConfig(const std::string& contents);
+  int ApplySharedHostConfig(const std::string& contents, bool* save_failed = nullptr);
 
  private:
   int CommitIni(bool warn_only = false);
@@ -137,7 +158,7 @@ class ConfigCenter {
   CONNECTION_MODE connection_mode_ = CONNECTION_MODE::DEVICE_ID;
   bool enable_ip_direct_ = true;
   std::atomic<bool> desktop_realtime_rate_control_{true};
-  VIDEO_ENCODE_FORMAT video_encode_format_ = VIDEO_ENCODE_FORMAT::H264;
+  VIDEO_ENCODE_FORMAT video_encode_format_ = VIDEO_ENCODE_FORMAT::H264_H265;
   TURN_MODE turn_mode_ = TURN_MODE::AUTO_UDP_TCP;
   static constexpr int kDefaultDirectStartBitrateBps = 2'500'000;
   static constexpr int kDefaultRelayStartBitrateBps = 1'500'000;
@@ -152,13 +173,17 @@ class ConfigCenter {
   bool enable_self_hosted_ = false;
   bool enable_autostart_ = false;
   bool enable_daemon_ = false;
-  std::atomic<bool> enable_privacy_screen_{true};
+  std::atomic<bool> enable_privacy_screen_{false};
   std::atomic<bool> privacy_local_unlock_allowed_{true};
   std::atomic<bool> privacy_black_screen_{false};
-  std::atomic<bool> lock_on_disconnect_{true};
+#ifdef __APPLE__
+  std::atomic<bool> auto_virtual_display_{true};
+#endif
+  std::atomic<bool> lock_on_disconnect_{false};
   std::atomic<bool> trusted_devices_only_{false};
   std::atomic<bool> save_remote_previews_{true};
   std::atomic<bool> pause_video_when_minimized_{true};
+  std::atomic<bool> swap_macos_ctrl_cmd_{false};
   std::atomic<int> mouse_sensitivity_percent_{100};
   int legacy_wheel_sensitivity_percent_ = 100;
   std::map<std::string, int> device_wheel_sensitivity_;

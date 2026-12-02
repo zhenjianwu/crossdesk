@@ -8,16 +8,21 @@
 #define _GALLERY_WORKSPACE_H_
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gallery_storage.h"
 #include "gallery_stream_settings.h"
+#include "network/lan/lan_identity.h"
+#include "thumbnail.h"
 
 namespace crossdesk::gallery {
 struct Member {
@@ -35,6 +40,8 @@ struct Workspace {
   int page = 0;
   int capacity = 6;
   StreamSettings stream_settings;
+  // Persist dialable endpoints only. Passwords and fingerprints belong to history.
+  std::map<std::string, std::string> lan_endpoints;
 
   static std::string NormalizeId(const std::string &input) {
     std::string result;
@@ -62,11 +69,20 @@ struct Workspace {
            std::all_of(id.begin(), id.end(),
                        [](unsigned char c) { return c >= '0' && c <= '9'; });
   }
+  std::string RegisterLanEndpoint(const std::string &input) {
+    const auto [address, port] = lan::ParseEndpoint(input, 52888);
+    auto id = Thumbnail::LanRecordId(address, port);
+    lan_endpoints[id] = lan::FormatEndpoint(address, port);
+    return id;
+  }
+  static bool ValidMemberId(const std::string &id) {
+    return ValidId(id) || Thumbnail::IsLanRecordId(id);
+  }
   bool Contains(const std::string &id) const {
     return wall_ids_.count(id) != 0;
   }
   bool Add(const std::string &id, const std::string &group = {}) {
-    if (!ValidId(id))
+    if (!ValidId(id) && !lan_endpoints.contains(id))
       return false;
     const bool joined = wall_ids_.insert(id).second;
     // A device grouped earlier in history joins at the end when explicitly
@@ -102,7 +118,7 @@ struct Workspace {
   }
   bool SwapPositions(const std::string &source, const std::string &target,
                      const std::vector<std::string> &visible_ids) {
-    if (source == target || !ValidId(source) || !ValidId(target) ||
+    if (source == target || !ValidMemberId(source) || !ValidMemberId(target) ||
         std::find(visible_ids.begin(), visible_ids.end(), source) == visible_ids.end() ||
         std::find(visible_ids.begin(), visible_ids.end(), target) == visible_ids.end())
       return false;
@@ -113,7 +129,7 @@ struct Workspace {
       if (known.insert(id).second) ordered.push_back(id);
     // Active-only devices can be arranged without enrolling them in the wall.
     for (const auto &id : visible_ids)
-      if (ValidId(id) && known.insert(id).second) ordered.push_back(id);
+      if (ValidMemberId(id) && known.insert(id).second) ordered.push_back(id);
     std::iter_swap(std::find(ordered.begin(), ordered.end(), source),
                    std::find(ordered.begin(), ordered.end(), target));
     device_order_ = std::move(ordered);
@@ -149,7 +165,7 @@ struct Workspace {
   // Both editors replace the same group assignments without changing wall
   // enrollment. Keep the position of devices already on the wall untouched.
   bool SetGroups(const std::string &id, const std::vector<std::string> &names) {
-    if (!ValidId(id))
+    if (!ValidMemberId(id))
       return false;
     std::vector<Member> replacements;
     std::set<std::string> seen;
@@ -182,6 +198,118 @@ struct Workspace {
     return std::any_of(members.begin(), members.end(),
                        [&](const auto &m) { return m.id == id; });
   }
+  static constexpr size_t kMaxGroupNameLength = 64;
+
+  enum class GroupNameError {
+    kOk,
+    kEmpty,
+    kTooLong,
+    kReserved,
+    kNotFound,
+    kDuplicate,
+  };
+
+  static std::string TrimGroupName(std::string_view input) {
+    // UTF-8 encodings of the Unicode White_Space property, independent of locale.
+    static constexpr auto spaces = std::to_array<std::string_view>({
+        " ", "\t", "\n", "\v", "\f", "\r", "\u0085", "\u00a0", "\u1680",
+        "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005", "\u2006",
+        "\u2007", "\u2008", "\u2009", "\u200a", "\u2028", "\u2029", "\u202f",
+        "\u205f", "\u3000"});
+    while (!input.empty()) {
+      const auto space = std::find_if(spaces.begin(), spaces.end(),
+          [&](auto s) { return input.starts_with(s); });
+      if (space == spaces.end()) break;
+      input.remove_prefix(space->size());
+    }
+    while (!input.empty()) {
+      const auto space = std::find_if(spaces.begin(), spaces.end(),
+          [&](auto s) { return input.ends_with(s); });
+      if (space == spaces.end()) break;
+      input.remove_suffix(space->size());
+    }
+    return std::string(input);
+  }
+  static size_t GroupNameLength(std::string_view name) {
+    size_t count = 0;
+    for (unsigned char ch : name)
+      if ((ch & 0xC0) != 0x80)
+        ++count;
+    return count;
+  }
+  static bool HasControlCharacters(std::string_view name) {
+    return std::any_of(name.begin(), name.end(), [](unsigned char ch) {
+      return ch < 0x20 || ch == 0x7F;
+    });
+  }
+  static bool IsReservedGroupName(
+      std::string_view name,
+      const std::vector<std::string> &extra_reserved = {}) {
+    if (name == "全部设备" || name == "未分组" ||
+        name == "All devices" || name == "Ungrouped")
+      return true;
+    return std::any_of(extra_reserved.begin(), extra_reserved.end(),
+                       [&](const auto &reserved) {
+                         return !reserved.empty() && name == reserved;
+                       });
+  }
+  GroupNameError ValidateGroupName(
+      std::string_view candidate,
+      const std::vector<std::string> &extra_reserved = {}) const {
+    const auto trimmed = TrimGroupName(candidate);
+    if (trimmed.empty() || HasControlCharacters(trimmed))
+      return GroupNameError::kEmpty;
+    if (GroupNameLength(trimmed) > kMaxGroupNameLength)
+      return GroupNameError::kTooLong;
+    if (IsReservedGroupName(trimmed, extra_reserved))
+      return GroupNameError::kReserved;
+    return GroupNameError::kOk;
+  }
+  bool HasGroup(std::string_view name) const {
+    return std::find(groups.begin(), groups.end(), name) != groups.end();
+  }
+  GroupNameError ResolveAssignmentGroup(
+      std::string &name, const std::vector<std::string> &extra_reserved) const {
+    // Reuse persisted names verbatim, including names accepted by older clients.
+    if (name.empty() || HasGroup(name)) return GroupNameError::kOk;
+    name = TrimGroupName(name);
+    if (HasGroup(name)) return GroupNameError::kOk;
+    return ValidateGroupName(name, extra_reserved);
+  }
+  GroupNameError ValidateRenameGroup(
+      const std::string &old_name, const std::string &new_name,
+      const std::vector<std::string> &extra_reserved = {}) const {
+    if (old_name.empty() || !HasGroup(old_name))
+      return GroupNameError::kNotFound;
+    const auto name_error = ValidateGroupName(new_name, extra_reserved);
+    if (name_error != GroupNameError::kOk)
+      return name_error;
+    const auto trimmed = TrimGroupName(new_name);
+    if (trimmed != old_name && HasGroup(trimmed))
+      return GroupNameError::kDuplicate;
+    return GroupNameError::kOk;
+  }
+  bool RenameGroup(std::string old_name, const std::string &new_name) {
+    if (ValidateRenameGroup(old_name, new_name) != GroupNameError::kOk)
+      return false;
+    const auto trimmed = TrimGroupName(new_name);
+    if (trimmed == old_name)
+      return true;
+    const auto group_it = std::find(groups.begin(), groups.end(), old_name);
+    *group_it = trimmed;
+    std::vector<Member> updated;
+    updated.reserve(members.size());
+    std::set<std::string> seen_renamed;
+    for (auto &member : members) {
+      if (member.group == old_name)
+        member.group = trimmed;
+      if (member.group == trimmed && !seen_renamed.insert(member.id).second)
+        continue;
+      updated.push_back(std::move(member));
+    }
+    members = std::move(updated);
+    return true;
+  }
   bool DeleteGroup(std::string name) {
     if (name.empty() || !std::erase(groups, name)) return false;
     // The first assignment determines the default wall order. Keep its slot
@@ -209,6 +337,7 @@ struct Workspace {
     if (group.empty()) {
       // Removing from the wall leaves history's group assignments intact.
       wall_ids_.erase(id);
+      lan_endpoints.erase(id);
       std::erase(device_order_, id);
     } else if (MatchesGroup(id, group)) {
       // Removing the last named group leaves an ungrouped wall member.
@@ -246,6 +375,16 @@ struct Workspace {
       if (version == 2 && !doc.at("wall_ids").is_array())
         return false;
       Workspace loaded;
+      if (doc.contains("lan_endpoints") && doc["lan_endpoints"].is_array()) {
+        for (const auto &endpoint : doc["lan_endpoints"]) {
+          if (!endpoint.is_string()) continue;
+          try {
+            loaded.RegisterLanEndpoint(endpoint.get<std::string>());
+          } catch (const std::runtime_error &) {
+            continue;
+          }
+        }
+      }
       if (doc.contains("stream_settings"))
         loaded.stream_settings = StreamSettings::FromJson(doc["stream_settings"]);
       for (const auto &member : doc.at("members")) {
@@ -258,7 +397,7 @@ struct Workspace {
       if (version == 2)
         for (const auto &value : doc.at("wall_ids")) {
           const auto id = value.get<std::string>();
-          if (ValidId(id) && loaded.HasAssignments(id))
+          if ((ValidId(id) || loaded.lan_endpoints.contains(id)) && loaded.HasAssignments(id))
             loaded.wall_ids_.insert(id);
         }
       if (doc.contains("device_order") && doc["device_order"].is_array()) {
@@ -266,12 +405,13 @@ struct Workspace {
         for (const auto &value : doc["device_order"]) {
           if (!value.is_string()) continue;
           const auto id = value.get<std::string>();
-          if (ValidId(id) && seen.insert(id).second)
+          if (ValidMemberId(id) && seen.insert(id).second)
             loaded.device_order_.push_back(id);
         }
       }
       members = std::move(loaded.members);
       groups = std::move(loaded.groups);
+      lan_endpoints = std::move(loaded.lan_endpoints);
       wall_ids_ = std::move(loaded.wall_ids_);
       device_order_ = std::move(loaded.device_order_);
       stream_settings = loaded.stream_settings;
@@ -287,6 +427,8 @@ struct Workspace {
                          {"wall_ids", wall_ids_},
                          {"device_order", device_order_},
                          {"stream_settings", stream_settings.ToJson()}};
+      for (const auto &[id, endpoint] : lan_endpoints)
+        if (Contains(id)) doc["lan_endpoints"].push_back(endpoint);
       for (const auto &m : members)
         doc["members"].push_back({{"id", m.id}, {"group", m.group}});
       return WriteAtomically(path, doc.dump(2));
@@ -300,7 +442,7 @@ private:
   std::vector<std::string> device_order_;
 
   bool AddAssignment(const std::string &id, const std::string &group) {
-    if (!ValidId(id))
+    if (!ValidMemberId(id))
       return false;
     if (std::any_of(members.begin(), members.end(), [&](const auto &m) {
           return m.id == id && m.group == group;

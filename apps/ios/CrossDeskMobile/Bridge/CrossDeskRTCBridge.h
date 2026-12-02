@@ -74,8 +74,12 @@ typedef struct {
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didChangeIdentityStorageError:(BOOL)hasError;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
+    joinDelivery:(NSString *)status remoteID:(NSString *)remoteID;
+- (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didChangeConnectionState:(CrossDeskConnectionState)state
-                    remoteID:(NSString *)remoteID;
+                    remoteID:(NSString *)remoteID
+                      detail:(NSString *)detail
+    NS_SWIFT_NAME(rtcBridge(_:didChange:remoteID:detail:));
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didProvisionIdentity:(NSString *)identity;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
@@ -90,7 +94,10 @@ typedef struct {
           displayNames:(NSArray<NSString *> *)displayNames
           displaySizes:(NSArray<NSValue *> *)displaySizes
  supportsVideoSettings:(BOOL)supportsVideoSettings
-     supportsTextInput:(BOOL)supportsTextInput;
+ supportsHighFrameRate:(BOOL)supportsHighFrameRate
+     supportsTextInput:(BOOL)supportsTextInput
+ supportsRelativeMouse:(BOOL)supportsRelativeMouse
+   supportsNativeTouch:(BOOL)supportsNativeTouch;
 - (void)rtcBridge:(CrossDeskRTCBridge *)bridge
     didReceiveVideoSettingsQuality:(NSInteger)quality
                         frameRate:(NSInteger)frameRate
@@ -153,7 +160,9 @@ typedef struct {
 /// All MiniRTC ownership and calls are serialized internally. Delegate methods
 /// are delivered on the main queue so SwiftUI never touches callback threads.
 @interface CrossDeskRTCBridge : NSObject
++ (NSString *)gameLayout:(NSString *)request NS_SWIFT_NAME(gameLayout(_:));
 + (NSString *)historyEndpoint:(NSString *)host port:(NSInteger)port NS_SWIFT_NAME(historyEndpoint(_:port:));
++ (BOOL)isDomainEndpoint:(NSString *)input NS_SWIFT_NAME(isDomainEndpoint(_:));
 + (nullable NSString *)directEndpoint:(NSString *)input NS_SWIFT_NAME(directEndpoint(_:));
 + (nullable NSDictionary<NSString *, NSString *> *)deviceTrustInfoForDeviceID:(NSString *)deviceID;
 
@@ -185,13 +194,22 @@ typedef struct {
 - (void)sendAnnouncementRequest:(NSData *)request requestID:(NSString *)requestID
     NS_SWIFT_NAME(sendAnnouncementRequest(_:requestID:));
 
-- (void)connectToRemoteID:(NSString *)remoteID password:(NSString *)password
-      displayResolutions:(NSData *)displayResolutions;
+- (void)connectToRemoteID:(NSString *)remoteID
+                 password:(NSString *)password
+              expectedKey:(NSString *)expectedKey
+                    saved:(BOOL)saved
+       displayResolutions:(NSData *)displayResolutions;
 - (void)disconnect;
 // Close both session and signaling peers, including automatic reconnection.
+- (void)verifySignaling;
 - (void)stopNetworking;
 - (void)requestKeyFrame;
 
+- (void)gameControl:(NSInteger)control x:(float)x y:(float)y binding:(NSInteger)binding
+           pointerX:(float)pointerX pointerY:(float)pointerY
+    NS_SWIFT_NAME(gameControl(_:x:y:binding:pointerX:pointerY:));
+- (void)sendTouchContacts:(NSArray<NSArray<NSNumber *> *> *)contacts display:(NSInteger)display
+    NS_SWIFT_NAME(sendTouch(contacts:display:));
 - (void)sendPointerAtX:(float)x
                      y:(float)y
                 action:(CrossDeskPointerAction)action

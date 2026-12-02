@@ -10,10 +10,10 @@
 
 namespace crossdesk {
 
-int GuiApplication::RunUnattended(void* stop_event) {
+int GuiApplication::RunUnattended(void* stop_event, void* heartbeat) {
   if (!stop_event || !IsLocalSystemProcess() ||
-      (!IsUnattendedEnabled() && !SharedHostIdentity::GuiPresent()) ||
-      !PrepareUnattendedDirectory(false))
+      !RepairUnattendedDirectory(false) ||
+      (!IsUnattendedEnabled() && !SharedHostIdentity::GuiPresent()))
     return 1;
   unattended_host_ = true;
   DWORD session = 0;
@@ -21,7 +21,6 @@ int GuiApplication::RunUnattended(void* stop_event) {
     return 1;
 
   path_manager_ = std::make_unique<PathManager>("CrossDesk");
-  const auto root = UnattendedDataPath();
   std::string identity_error;
   shared_identity_ = SharedHostIdentity::AcquireHost(identity_error);
   if (!shared_identity_) {
@@ -29,7 +28,9 @@ int GuiApplication::RunUnattended(void* stop_event) {
     return 1;
   }
   cache_path_ = shared_identity_->CachePath().string();
-  exec_log_path_ = (root / L"logs").string();
+  const auto log_directory = UnattendedLogPath();
+  if (log_directory.empty()) return 1;
+  exec_log_path_ = log_directory.string();
   dll_log_path_ = exec_log_path_;
   InitializeLogger();
   LOG_INFO("Unattended host initialized in session {}", session);
@@ -49,7 +50,11 @@ int GuiApplication::RunUnattended(void* stop_event) {
   if (!SDL_Init(SDL_INIT_EVENTS)) return 1;
   devices_.Initialize();
   local_host_ = std::make_shared<LocalHostChannel>(true);
-  ULONGLONG last_status = 0;
+  ULONGLONG next_heartbeat = 0;
+  ULONGLONG next_status_check = 0;
+  ULONGLONG next_status_heartbeat = 0;
+  bool published_online = false;
+  std::string published_identity;
   ULONGLONG next_peer_attempt = 0;
   while (WaitForSingleObject(stop_event, 16) == WAIT_TIMEOUT) {
     HandleSessionCleanup();
@@ -68,16 +73,34 @@ int GuiApplication::RunUnattended(void* stop_event) {
     HandleWindowsServiceIntegration();
     devices_.UpdateInteractions();
     ShareLocalCursorState();
-    if (now - last_status >= 1000) {
-      last_status = now;
-      if (!WriteUnattendedStatus(settings_.ActiveIdentity(),
-                                 signal_connected_.load(), session)) {
-        LOG_WARN("Could not publish unattended host status");
+    if (heartbeat && now >= next_heartbeat) {
+      SetEvent(heartbeat);
+      next_heartbeat = now + 1000;
+    }
+    if (now >= next_status_check) {
+      next_status_check = now + 250;
+      const bool online = signal_connected_.load();
+      const auto identity = settings_.ActiveIdentity();
+      if (now >= next_status_heartbeat || online != published_online ||
+          identity != published_identity) {
+        std::string diagnostic;
+        if (WriteUnattendedStatus(identity, online, session, &diagnostic)) {
+          published_online = online;
+          published_identity = identity;
+          // The CLI expires samples at ten seconds and also checks the PID.
+          next_status_heartbeat = now + 5000;
+          if (!diagnostic.empty())
+            LOG_WARN("Repaired machine identity directory permissions: {}", diagnostic);
+        } else {
+          next_status_check = now + 1000;
+          LOG_WARN("Could not publish unattended host status: {}", diagnostic);
+        }
       }
     }
     // Pump native device messages without constructing an application window.
     MSG message{};
-    while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+    for (unsigned count = 0;
+         count < 64 && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE); ++count) {
       TranslateMessage(&message);
       DispatchMessageW(&message);
     }

@@ -1,7 +1,4 @@
-// clang-format off
 #include <Windows.h>
-#include <TlHelp32.h>
-// clang-format on
 #include <WtsApi32.h>
 #include <libyuv.h>
 #include <sddl.h>
@@ -28,11 +25,12 @@
 #include "platform/path_backend.h"
 #include "rd_log.h"
 #include "session_helper_shared.h"
+#include "session_ui_processes.h"
 #include "secure_text_input.h"
 #include "secure_desktop_dxgi_capture.h"
 #include "secure_desktop_wgc_capture.h"
 #include "capture_backend_policy.h"
-#include "secure_desktop_frame_pacer.h"
+#include "capture_frame_pacer.h"
 #include "secure_desktop_nv12_cache.h"
 #include "service_lifetime.h"
 #include "shutdown_order.h"
@@ -42,12 +40,10 @@
 #include "usbmmidd_virtual_display.h"
 #include "windows_cursor_state.h"
 #include "cursor_draw.h"
-#include "dxgi_cursor_state.h"
 #include "windows_input_marker.h"
 #include "windows_text_input.h"
 #include "windows_key_metadata.h"
 #include "../windows_thread_dpi.h"
-#include "../privacy/privacy_cursor_guard.h"
 
 namespace {
 
@@ -107,6 +103,7 @@ struct SecureSharedCaptureState {
   uint8_t* frame_view = nullptr;
   uint32_t sequence = 0;
   std::atomic<ULONGLONG> last_owner_refresh{0};
+  std::atomic<int> frame_rate{30};
   // Last member: joins/cleans the producer before any captured state is destroyed.
   crossdesk::SharedCaptureLifecycle lifecycle;
 };
@@ -286,47 +283,6 @@ InputDesktopInfo GetInputDesktopInfo() {
   return info;
 }
 
-bool IsProcessRunningInCurrentSession(const wchar_t* executable_name,
-                                      DWORD session_id) {
-  HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-  if (snapshot == INVALID_HANDLE_VALUE) {
-    return false;
-  }
-
-  PROCESSENTRY32W entry{};
-  entry.dwSize = sizeof(entry);
-  bool found = false;
-  if (Process32FirstW(snapshot, &entry)) {
-    do {
-      if (_wcsicmp(entry.szExeFile, executable_name) != 0) {
-        continue;
-      }
-
-      DWORD process_session_id = 0xFFFFFFFF;
-      if (ProcessIdToSessionId(entry.th32ProcessID, &process_session_id) &&
-          process_session_id == session_id) {
-        found = true;
-        break;
-      }
-    } while (Process32NextW(snapshot, &entry));
-  }
-
-  CloseHandle(snapshot);
-  return found;
-}
-
-bool IsLogonUiRunningInCurrentSession(DWORD session_id) {
-  return IsProcessRunningInCurrentSession(L"LogonUI.exe", session_id);
-}
-
-bool IsConsentUiRunningInCurrentSession(DWORD session_id) {
-  return IsProcessRunningInCurrentSession(L"Consent.exe", session_id);
-}
-
-bool IsLockAppRunningInCurrentSession(DWORD session_id) {
-  return IsProcessRunningInCurrentSession(L"LockApp.exe", session_id);
-}
-
 bool QuerySessionLockState(DWORD session_id, bool* session_locked_out) {
   if (session_locked_out == nullptr) {
     return false;
@@ -400,12 +356,7 @@ void UpdateHelperState(HelperState* helper_state) {
   }
 
   const ULONGLONG sample_started = GetTickCount64();
-  bool lock_app_process_running =
-      IsLockAppRunningInCurrentSession(helper_state->session_id);
-  bool logon_ui_visible =
-      IsLogonUiRunningInCurrentSession(helper_state->session_id);
-  bool consent_ui_visible =
-      IsConsentUiRunningInCurrentSession(helper_state->session_id);
+  const auto processes = crossdesk::QuerySessionUiProcesses(helper_state->session_id);
   // Process enumeration can straddle an unlock. Observe the input desktop
   // afterwards, and expose the sample's start time for service-side rejection.
   InputDesktopInfo desktop_info = GetInputDesktopInfo();
@@ -414,9 +365,9 @@ void UpdateHelperState(HelperState* helper_state) {
   bool session_locked = false;
   if (!QuerySessionLockState(helper_state->session_id, &session_locked)) {
     session_locked =
-        lock_app_process_running || logon_ui_visible || secure_desktop_active;
+        processes.lock_app || processes.logon || secure_desktop_active;
   }
-  const bool lock_app_visible = session_locked && lock_app_process_running;
+  const bool lock_app_visible = session_locked && processes.lock_app;
 
   std::lock_guard<std::mutex> lock(helper_state->mutex);
   helper_state->session_locked = session_locked;
@@ -424,8 +375,8 @@ void UpdateHelperState(HelperState* helper_state) {
   helper_state->input_desktop_error_code = desktop_info.error_code;
   helper_state->input_desktop_name = desktop_info.name;
   helper_state->lock_app_visible = lock_app_visible;
-  helper_state->logon_ui_visible = logon_ui_visible;
-  helper_state->consent_ui_visible = consent_ui_visible;
+  helper_state->logon_ui_visible = processes.logon;
+  helper_state->consent_ui_visible = processes.consent;
   helper_state->secure_desktop_active = secure_desktop_active;
   helper_state->last_update_tick = sample_started;
 }
@@ -1373,10 +1324,10 @@ std::vector<uint8_t> BuildTextResponseBytes(const std::string& response) {
 // Own the desktop before its capture objects, and release those objects before
 // restoring the original desktop. Shared and pipe capture use the same order.
 struct SecureDesktopCaptureResources {
+  explicit SecureDesktopCaptureResources(const std::atomic<int>* frame_rate = nullptr)
+      : live_frame_rate(frame_rate) {}
+  const std::atomic<int>* const live_frame_rate;
   ScopedInteractiveDesktop desktop;
-  // Destroy before releasing the bound desktop, after capture objects.
-  std::unique_ptr<crossdesk::PrivacyCursorGuard> cursor_guard;
-  bool cursor_hidden = false;
   HDC screen_dc = nullptr;
   HDC mem_dc = nullptr;
   HBITMAP dib = nullptr;
@@ -1413,7 +1364,7 @@ struct SecureDesktopCaptureResources {
     return false;
   }
 
-  bool Initialize(const SecureCaptureRequest& request, bool shared = false) {
+  bool Initialize(const SecureCaptureRequest& request) {
     const auto fallback = DesktopNameForInteractiveStage(
         request.interactive_stage, request.interactive_desktop);
     if (!desktop.Bind(fallback.empty() ? L"Winlogon" : fallback)) {
@@ -1422,19 +1373,6 @@ struct SecureDesktopCaptureResources {
     if (!desktop.IsReceivingInput()) {
       SetLastError(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION);
       return Fail("inactive_capture_desktop");
-    }
-    if (shared && !request.show_cursor && request.owner_process) {
-      cursor_guard = std::make_unique<crossdesk::PrivacyCursorGuard>();
-      std::string cursor_error;
-      cursor_hidden = cursor_guard->Start(cursor_error,
-          L"winsta0\\" + desktop.name(), request.owner_process.get());
-      if (cursor_hidden) {
-        LOG_INFO("Secure capture: system cursor hidden on '{}'; native controller draws it",
-                 WideToUtf8(desktop.name()));
-      } else {
-        LOG_WARN("Secure capture: cursor exclusion unavailable: {}", cursor_error);
-        cursor_guard.reset();
-      }
     }
     return true;
   }
@@ -1463,19 +1401,6 @@ struct SecureDesktopCaptureResources {
 
   bool Capture(const SecureCaptureRequest& request, bool wait_for_first_frame = false) {
     frame_pending = false;
-    if (cursor_hidden) {
-      std::string cursor_error;
-      if (!cursor_guard->Healthy(cursor_error)) {
-        cursor_hidden = false;
-        cursor_guard.reset();
-        dxgi.reset();
-        wgc.reset();
-        next_gpu_attempt = 0;
-        wgc_attempted = false;
-        LOG_WARN("Secure capture: cursor helper stopped; restoring captured cursor: {}",
-                 cursor_error);
-      }
-    }
     const ULONGLONG now = GetTickCount64();
     const bool retry_gpu = now >= next_gpu_attempt;
     if (retry_gpu) {
@@ -1521,7 +1446,7 @@ struct SecureDesktopCaptureResources {
       } else if (backend == crossdesk::ScreenCaptureMethod::Wgc) {
         if (!wgc && !wgc_attempted) {
           wgc_attempted = true;
-          auto candidate = std::make_unique<crossdesk::SecureDesktopWgcCapture>();
+          auto candidate = std::make_unique<crossdesk::SecureDesktopWgcCapture>(live_frame_rate);
           const int result = candidate->Initialize(request.left, request.top, request.width,
                   request.height, request.fps, request.show_cursor);
           if (result == 0) {
@@ -1564,12 +1489,10 @@ struct SecureDesktopCaptureResources {
     if (GetCursorInfo(&cursor)) {
       static thread_local crossdesk::WindowsCursorState cursor_state;
       crossdesk::CursorState state{};
-      // MagShowSystemCursor hides the pointer without clearing CURSOR_SHOWING.
-      // A successfully hidden pointer is separate, regardless of the driver's
-      // usual software-cursor default on Winlogon.
-      const bool embedded = using_wgc ? wgc->CursorEmbedded()
-          : !(cursor_hidden || crossdesk::SharedDxgiCursorState().PrivacyCursorHidden()) &&
-                using_dxgi && dxgi->CursorEmbedded(cursor);
+      // Preserve the host's pointer on UAC and sign-in screens. Suppress the
+      // controller's pointer only when the backend already includes it.
+      const bool embedded = (using_dxgi && dxgi->CursorEmbedded(cursor)) ||
+                            (using_wgc && wgc->CursorEmbedded());
       cursor_state.Sample(cursor, embedded, &state);
       cursor_snapshot.valid = 1;
       cursor_snapshot.visible = state.visible;
@@ -1692,7 +1615,7 @@ void SecureDesktopSharedCaptureThread(SecureSharedCaptureState* capture_state) {
   }
 
   crossdesk::ScopedWindowsPhysicalCoordinates physical_coordinates;
-  crossdesk::SecureDesktopFramePacer pacer(request.fps);
+  crossdesk::CaptureFramePacer pacer;
   std::unique_ptr<SecureDesktopCaptureResources> capture;
   ULONGLONG last_error_tick = 0;
   auto stats_started = std::chrono::steady_clock::now();
@@ -1712,7 +1635,7 @@ void SecureDesktopSharedCaptureThread(SecureSharedCaptureState* capture_state) {
           "converted_frames={}, reused_frames={}",
           frame_count / elapsed, capture_ms / frame_count,
           convert_ms / frame_count, publish_ms / frame_count, request.width,
-          request.height, request.fps, dxgi_frames, dxgi_updates, wgc_frames,
+          request.height, capture_state->frame_rate.load(), dxgi_frames, dxgi_updates, wgc_frames,
           frame_count - dxgi_frames - wgc_frames, converted_frames,
           frame_count - converted_frames);
     }
@@ -1739,8 +1662,8 @@ void SecureDesktopSharedCaptureThread(SecureSharedCaptureState* capture_state) {
       capture.reset();
     }
     if (!capture) {
-      capture = std::make_unique<SecureDesktopCaptureResources>();
-      if (!capture->Initialize(request, true)) {
+      capture = std::make_unique<SecureDesktopCaptureResources>(&capture_state->frame_rate);
+      if (!capture->Initialize(request)) {
         const DWORD error = capture->error_code;
         capture.reset();
         const ULONGLONG now = GetTickCount64();
@@ -1819,7 +1742,7 @@ void SecureDesktopSharedCaptureThread(SecureSharedCaptureState* capture_state) {
     }
 
     if (capture) {
-      pacer.Wait(frame_started);
+      pacer.Wait(frame_started, capture_state->frame_rate.load(std::memory_order_relaxed));
     } else {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -1923,6 +1846,7 @@ std::vector<uint8_t> PrepareSecureDesktopSharedCapture(
   capture_state->frame_view = frame_view;
   capture_state->sequence = 0;
   capture_state->request = request;
+  capture_state->frame_rate.store(request.fps, std::memory_order_relaxed);
   capture_state->last_owner_refresh.store(GetTickCount64(), std::memory_order_relaxed);
 
   return {};
@@ -1946,12 +1870,14 @@ std::vector<uint8_t> StartSecureDesktopSharedCapture(
       },
       [&] {
         // A timed-out caller may retry a start that already succeeded.
-        const bool reuse = capture_state->request == request &&
+        const bool reuse = capture_state->request.SameSurface(request) &&
             capture_state->request.owner_pid == request.owner_pid &&
             capture_state->request.owner_process &&
             WaitForSingleObject(capture_state->request.owner_process.get(), 0) == WAIT_TIMEOUT;
-        if (reuse)
+        if (reuse) {
+          capture_state->frame_rate.store(request.fps, std::memory_order_relaxed);
           capture_state->last_owner_refresh.store(GetTickCount64(), std::memory_order_relaxed);
+        }
         return reuse;
       });
   if (result == crossdesk::SharedCaptureLifecycle::StartResult::ShuttingDown) {

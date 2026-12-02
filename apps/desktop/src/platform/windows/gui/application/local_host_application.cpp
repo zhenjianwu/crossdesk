@@ -7,6 +7,7 @@
 #include <tuple>
 
 #include "interactive_desktop.h"
+#include "service_host.h"
 #include "localization.h"
 #include "rd_log.h"
 #include "platform/windows/screen_capturer/dxgi_cursor_state.h"
@@ -47,6 +48,7 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
       type == static_cast<int>(ControlType::privacy_command);
   const bool audio = type == static_cast<int>(ControlType::audio_capture);
   uint64_t epoch = 0;
+  int64_t connected_at = 0;
   {
     std::lock_guard lock(local_host_state_mutex_);
     const auto found = local_controller_info_.find(id);
@@ -59,6 +61,7 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
     }
     if (!trusted) return true;
     epoch = found->second.at("epoch");
+    connected_at = found->second.value("connected_at", int64_t{0});
     if (host_info) found->second["host_info"] = action;
     if (preview) found->second["preview"] = action;
   }
@@ -66,7 +69,8 @@ bool GuiRuntime::ForwardUserSessionData(const std::string& id,
       (user_stream || user_control || host_info || preview || audio)) {
     // IPC uses the native label; the Web alias belongs to the SCTP boundary.
     const auto& forwarded_stream = stream == kWebControlStream ? control_data_label_ : stream;
-    if (!local_host_->Send({{"op", "data"}, {"id", id}, {"epoch", epoch}, {"stream", forwarded_stream},
+    if (!local_host_->Send({{"op", "data"}, {"id", id}, {"epoch", epoch},
+        {"connected_at", connected_at}, {"stream", forwarded_stream},
         {"bytes", Json::binary(std::vector<uint8_t>(data, data + size))}})) {
       LOG_WARN(
           "Cannot forward user-session data on {}; reconnecting local frontend",
@@ -106,11 +110,14 @@ void GuiRuntime::PublishLocalHostStatus() {
       {"capture", screen_capturer_is_started_ && host_capture_tick_ != 0 &&
                   SDL_GetTicks() - host_capture_tick_.load() < 2000},
       {"cursor_owned", devices_.OwnsNativeCursor()},
-      {"password_pending", password_pending}};
+      {"password_pending", password_pending}, {"identity_rejected", CanRegisterDevice()}};
   // Settings/trust mutations invalidate this profile; reattachment sends a
   // full snapshot. Frequent heartbeats carry only changed large fields.
   const bool refresh_profile = local_host_profile_dirty_.exchange(false);
   if (refresh_profile) {
+    // The GUI reads these fixed log files under its own Windows token.
+    const auto directory = std::filesystem::path(dll_log_path_).u8string();
+    status["diagnostic_log_directory"] = std::string(directory.begin(), directory.end());
     status["config"] = config_center_->ExportSharedHostConfig();
     auto& trusted = status["trusted"] = Json::array();
     if (trusted_devices_)
@@ -122,6 +129,31 @@ void GuiRuntime::PublishLocalHostStatus() {
   }
   if (local_host_->Send(status)) local_host_status_.values.update(status);
   else if (refresh_profile) local_host_profile_dirty_ = true;
+}
+
+void GuiApplication::PollHostPresence(uint64_t now) {
+  if (!host_presence_worker_) {
+    host_presence_worker_ = std::make_unique<ServiceQueryWorker>([](const std::string&) {
+      ServiceQueryResult result;
+      result.response = QueryCrossDeskService("host-presence", 500);
+      return result;
+    });
+  }
+  if (auto result = host_presence_worker_->Take()) {
+    const auto status = Json::parse(result->response, nullptr, false);
+    service_host_online_.reset();
+    service_host_in_other_session_ = false;
+    if (status.is_object() && status.contains("ok") && status["ok"] == true &&
+        status.contains("online") && status["online"].is_boolean() &&
+        status.contains("session_id") && status["session_id"].is_number_unsigned()) {
+      service_host_online_ = status["online"].get<bool>();
+      service_host_in_other_session_ = !IsCurrentProcessSession(status["session_id"].get<DWORD>());
+    }
+  }
+  if (now >= next_host_presence_query_) {
+    host_presence_worker_->RequestStatus();
+    next_host_presence_query_ = now + 2000;
+  }
 }
 
 void GuiApplication::TickLocalHost() {
@@ -144,7 +176,8 @@ void GuiApplication::TickLocalHost() {
     mirrored_controllers_.erase(id);
     local_controller_info_.erase(id);
   };
-  const auto ensure_mirror = [this, &remove_mirror](const std::string& id, uint64_t epoch) {
+  const auto ensure_mirror = [this, &remove_mirror](
+      const std::string& id, uint64_t epoch, int64_t connected_at) {
     if (!peer_ || !peer_events_ || !epoch || id.empty() || id.size() > 128) return false;
     uint64_t existing = 0;
     {
@@ -155,11 +188,20 @@ void GuiApplication::TickLocalHost() {
     if (existing == epoch) return true;
     local_host_status_.controllers_dirty = true;
     if (existing) remove_mirror(id);
+    // Reattaching the frontend to the same service admission must retain a
+    // manual deletion's generation while that remote controller stays online.
+    auto saved = detached_mirror_history_.extract(id);
+    if (saved && saved.mapped().first == epoch &&
+        saved.mapped().second.record.connected_at == connected_at &&
+        saved.mapped().second.store == thumbnail_) {
+      std::unique_lock lock(connection_status_mutex_);
+      controller_history_[id] = std::move(saved.mapped().second);
+    }
     {
       std::lock_guard lock(local_host_state_mutex_);
       mirrored_controllers_[id] = epoch;
     }
-    peer_events_->ApplyConnectionStatus(MiniRtcConnectionConnected, id);
+    peer_events_->ApplyConnectionStatus(MiniRtcConnectionConnected, id, connected_at);
     return true;
   };
   for (auto& message : local_host_->Receive()) {
@@ -275,20 +317,22 @@ void GuiApplication::TickLocalHost() {
             }
             MiniRtcUpdateConnectionParams(peer_, &params);
           }
-        } else if (op == "reconnect") {
-          if (!peer_ || HasActiveSession()) {
-            const char* reason = !peer_ ? "Host signaling peer is unavailable"
-                                        : "Cannot reconnect signaling during an active session";
-            LOG_WARN("Host signaling reconnect skipped: {}", reason);
-            error(reason);
-          } else if (MiniRtcReconnectSignal(peer_) != 0) {
-            LOG_WARN("Host signaling reconnect could not be started");
-            error("Could not start host signaling reconnect");
-          } else {
-            LOG_INFO("Host processed signaling reconnect request (online={})",
-                     signal_connected_.load());
-            PublishLocalHostStatus();
+        } else if (op == "reconnect" || op == "register_device") {
+          const bool register_device = op == "register_device";
+          const bool target_matches = !register_device ||
+              (message.at("device") == std::string(client_id_) &&
+               message.at("server") == config_center_->GetSignalServerHost() &&
+               message.at("port") == config_center_->GetSignalServerPort());
+          const bool accepted = target_matches && !HasActiveSession() &&
+                                ForceSignalReconnect(register_device) == 0;
+          if (message.contains("request")) {
+            local_host_->Send({{"op", "reconnect_result"}, {"request", message.at("request")},
+                               {"ok", accepted}});
+          } else if (!accepted) {
+            error("Cannot reconnect host signaling during an active session or while the peer is unavailable");
           }
+          LOG_INFO("Host signaling reconnect request accepted={}", accepted);
+          PublishLocalHostStatus();
         } else if (op == "trust_add") {
           if (!AddTrustedDevice(ReadDevice(message))) error("Could not add trusted device");
         } else if (op == "trust_remove") {
@@ -298,6 +342,11 @@ void GuiApplication::TickLocalHost() {
       }
 
       if (op == "attached" || op == "detached") {
+        if (host_presence_worker_) host_presence_worker_->Reset();
+        service_host_online_.reset();
+        service_host_in_other_session_ = false;
+        next_host_presence_query_ = 0;
+        local_status_deadline_ = op == "attached" ? GetTickCount64() + 15000 : 0;
         SharedDxgiCursorState().SetExternalControllerAvailable(op == "attached");
         local_config_sent_ = false;
         local_cursor_hidden_sent_.reset();
@@ -305,20 +354,32 @@ void GuiApplication::TickLocalHost() {
         local_cursor_policy_ready_ = false;
       }
       if (op == "attached") {
+        LOG_INFO("GUI connected to the persistent host channel");
         local_host_->Send({{"op", "hello"},
             {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
             {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
+        if (local_reconnect_on_attach_ && GetTickCount64() < local_reconnect_deadline_)
+          local_reconnect_on_attach_ = !local_host_->Send(
+              {{"op", "reconnect"}, {"request", local_reconnect_request_}});
       } else if (op == "detached") {
         SharedDxgiCursorState().SetExternalCursorHidden(false);
         signal_connected_ = false;
         device_presence_cache_.SetSignalConnected(false);
         signal_status_ = MiniRtcSignalReconnecting;
-        std::vector<std::string> ids;
+        std::map<std::string, uint64_t> mirrors;
         {
           std::lock_guard lock(local_host_state_mutex_);
-          for (const auto& [id, _] : mirrored_controllers_) ids.push_back(id);
+          mirrors = mirrored_controllers_;
         }
-        for (const auto& id : ids) remove_mirror(id);
+        for (const auto& [id, epoch] : mirrors) {
+          {
+            std::unique_lock lock(connection_status_mutex_);
+            auto history = controller_history_.extract(id);
+            if (history && history.mapped().store)
+              detached_mirror_history_[id] = {epoch, std::move(history.mapped())};
+          }
+          remove_mirror(id);
+        }
         privacy_.Disconnected();
       } else if (op == "status" && peer_) {
         // Retain omitted fields across heartbeats, including while a local
@@ -329,6 +390,7 @@ void GuiApplication::TickLocalHost() {
         // reuses this owner instead of launching another cursor hider.
         SharedDxgiCursorState().SetExternalCursorHidden(status.value("cursor_owned", false));
         const bool online = status.at("online");
+        local_status_deadline_ = GetTickCount64() + 15000;
         if (online && !signal_connected_) need_to_send_recent_connections_ = true;
         signal_connected_ = online;
         device_presence_cache_.SetSignalConnected(online);
@@ -369,7 +431,10 @@ void GuiApplication::TickLocalHost() {
           }
           for (const auto& id : removed) remove_mirror(id);
           for (const auto& [id, info] : controllers.items()) {
-            if (!ensure_mirror(id, info.at("epoch"))) { applied = false; continue; }
+            if (!ensure_mirror(id, info.at("epoch"), info.value("connected_at", int64_t{0}))) {
+              applied = false;
+              continue;
+            }
             if (info.contains("verified")) {
               std::lock_guard lock(controller_trust_mutex_);
               auto& trust = controller_trust_[id];
@@ -392,6 +457,7 @@ void GuiApplication::TickLocalHost() {
             }
           }
           local_host_status_.controllers_dirty = !applied;
+          if (applied) detached_mirror_history_.clear();
         }
         if (trusted_devices_ && local_host_status_.trusted_dirty) {
           std::vector<TrustedDevices::Device> current;
@@ -399,19 +465,21 @@ void GuiApplication::TickLocalHost() {
           trusted_devices_->Replace(current);
           local_host_status_.trusted_dirty = false;
         }
-        if (IsCurrentSessionUserDesktopActive()) {
-          privacy_.CaptureChanged(status.at("capture"));
-          privacy_.ResumeAfterDesktopRecovery();
-        } else privacy_.SuspendForDesktop();
       } else if (op == "data") {
         const auto id = message.at("id").get<std::string>();
-        if (!ensure_mirror(id, message.at("epoch"))) continue;
+        if (!ensure_mirror(id, message.at("epoch"), message.value("connected_at", int64_t{0}))) continue;
         const auto stream = message.at("stream").get<std::string>();
         const auto& data = message.at("bytes").get_binary();
         deliver(id, stream, reinterpret_cast<const char*>(data.data()), data.size());
       } else if (op == "signal" && peer_events_) {
         const auto data = message.at("message").get<std::string>();
         PeerEventHandler::OnSignalMessage(data.data(), data.size(), peer_events_.get());
+      } else if (op == "reconnect_result") {
+        if (local_reconnect_deadline_ && message.at("request") == local_reconnect_request_) {
+          local_reconnect_deadline_ = 0;
+          if (!message.at("ok").get<bool>())
+            error(localization::host_reconnect_failed[localization_language_index_]);
+        }
       } else if (op == "config_result") {
         if (!pending_local_config_.is_null() && message.at("request") == pending_local_config_.at("request")) {
           pending_local_config_ = Json{};
@@ -427,6 +495,25 @@ void GuiApplication::TickLocalHost() {
   if (managed_host_frontend_ && !pending_local_config_.is_null() && !local_config_sent_)
     local_config_sent_ = local_host_->Send(pending_local_config_);
   if (managed_host_frontend_) {
+    const auto now = GetTickCount64();
+    if (!local_host_->Connected()) PollHostPresence(now);
+    if (local_status_deadline_ && now >= local_status_deadline_) {
+      local_status_deadline_ = 0;
+      LOG_WARN("Persistent host status timed out; reattaching the user frontend");
+      local_host_->Reconnect();
+    }
+    if (local_reconnect_deadline_ && service_host_in_other_session_) {
+      // The service may have restarted in another session while this retry
+      // was waiting to attach. Discard the queued command for the old pipe.
+      local_reconnect_deadline_ = 0;
+      local_reconnect_on_attach_ = false;
+      if (!service_host_online_.value_or(false))
+        error(localization::host_other_session[localization_language_index_]);
+    } else if (local_reconnect_deadline_ && now >= local_reconnect_deadline_) {
+      local_reconnect_deadline_ = 0;
+      local_reconnect_on_attach_ = false;
+      if (!signal_connected_) error(localization::host_reconnect_timeout[localization_language_index_]);
+    }
     // Report only the GUI's own helper and privacy intent. Echoing a borrowed
     // host owner back as GUI-owned would create a feedback loop on release.
     const bool hidden = SharedDxgiCursorState().LocalPrivacyCursorHidden();

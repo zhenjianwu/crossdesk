@@ -2,73 +2,104 @@ import Foundation
 
 // Values match crossdesk::VideoSettings on the reliable control stream.
 struct RemoteVideoSettings: Equatable {
-    var quality = 2
-    var frameRate = 60
+    var quality = 1
+    var frameRate = 30
     var preference = 1
 
+    static let frameRates = [30, 60, 120, 144]
+
+    static func recommendation(longEdge: CGFloat) -> Int {
+        longEdge > 0 && longEdge <= 1280 ? 0 : 1
+    }
+    static func quality(saved: Int, recommended: Int) -> Int {
+        (0...2).contains(saved) ? saved : recommended
+    }
+
     var isValid: Bool {
-        (0...2).contains(quality) && [30, 60].contains(frameRate) &&
+        (0...2).contains(quality) && Self.frameRates.contains(frameRate) &&
             (0...2).contains(preference)
     }
 }
 
+struct VideoDefaultFields: OptionSet {
+    let rawValue: Int
+    static let quality = Self(rawValue: 1)
+    static let frameRate = Self(rawValue: 2)
+}
+
 struct RemoteVideoSettingsState {
     private(set) var supported = false
+    private(set) var supportsHighFrameRate = false
+    var frameRates: [Int] { supportsHighFrameRate ? RemoteVideoSettings.frameRates : [30, 60] }
+    private let initial: RemoteVideoSettings
     private(set) var selection: RemoteVideoSettings
     private(set) var applied: RemoteVideoSettings
+    private(set) var lastRequested: RemoteVideoSettings
+    private(set) var lastSaveFields: VideoDefaultFields = []
     private(set) var requestID: UInt32 = 0
     private(set) var pending = false
     private(set) var failed = false
-    private var appliedRequestID: UInt32 = 0
+    private(set) var hasConfirmation = false
+    private var outstanding: [UInt32: VideoDefaultFields] = [:]
 
-    init(preference: Int = 1) {
-        let settings = RemoteVideoSettings(preference: preference)
-        selection = settings
-        applied = settings
+    init(preference: Int = 1, recommended: Int = 1, savedQuality: Int = -1, savedRate: Int = 30) {
+        applied = RemoteVideoSettings(quality: recommended, frameRate: 30, preference: preference)
+        initial = RemoteVideoSettings(quality: RemoteVideoSettings.quality(saved: savedQuality, recommended: recommended),
+                                      frameRate: savedRate == 60 ? 60 : 30, preference: preference)
+        selection = initial
+        lastRequested = initial
     }
 
-    mutating func setSupported(_ value: Bool) {
+    mutating func setSupported(_ value: Bool, highFrameRate: Bool = false) {
         supported = value
+        supportsHighFrameRate = value && highFrameRate
         if !value {
-            selection = applied
+            outstanding.removeAll()
+            selection = hasConfirmation ? applied : initial
             pending = false
             failed = false
         }
     }
 
-    mutating func begin(_ settings: RemoteVideoSettings) -> UInt32? {
-        guard supported, settings.isValid else { return nil }
+    mutating func begin(_ settings: RemoteVideoSettings, saving fields: VideoDefaultFields = []) -> UInt32? {
+        guard supported, settings.isValid, frameRates.contains(settings.frameRate) else { return nil }
+        // Each wire request includes the entire selection, including pending edits.
+        lastSaveFields = pending ? lastSaveFields.union(fields) : fields
         requestID &+= 1
+        outstanding[requestID] = lastSaveFields
+        lastRequested = settings
         selection = settings
         pending = true
         failed = false
         return requestID
     }
 
+    @discardableResult
     mutating func receive(_ settings: RemoteVideoSettings,
-                          requestID responseID: UInt32, accepted: Bool) {
-        guard supported, settings.isValid,
-              Int32(bitPattern: requestID &- responseID) >= 0 else { return }
-        // A superseded success still establishes the rollback value for a
-        // newer request. A stale response must never replace its selection.
-        if accepted, Int32(bitPattern: responseID &- appliedRequestID) >= 0 {
+                          requestID responseID: UInt32, accepted: Bool) -> VideoDefaultFields {
+        guard supported, settings.isValid, frameRates.contains(settings.frameRate),
+              let fields = outstanding.removeValue(forKey: responseID) else { return [] }
+        if accepted {
+            hasConfirmation = true
             applied = settings
-            appliedRequestID = responseID
+            outstanding = outstanding.filter { Int32(bitPattern: $0.key &- responseID) > 0 }
         }
-        guard responseID == requestID else { return }
-        pending = false
-        failed = !accepted
-        selection = applied
+        if responseID == requestID {
+            pending = false
+            failed = !accepted
+        }
+        if !pending { selection = hasConfirmation ? applied : initial }
+        return accepted ? fields : []
     }
 
     mutating func expire(requestID expiredID: UInt32) {
         guard pending, expiredID == requestID else { return }
-        selection = applied
+        outstanding = outstanding.filter { $0.key == expiredID }
+        selection = hasConfirmation ? applied : initial
         pending = false
         failed = true
     }
 }
-
 
 struct RemoteDisplayResolution: Codable, Equatable, Hashable {
     let width: Int
@@ -78,12 +109,13 @@ struct RemoteDisplayResolution: Codable, Equatable, Hashable {
 }
 
 struct RemoteDisplayResolutionPreference: Codable, Equatable {
+    var pixel_size: RemoteDisplayResolution?
     let display_key: String
     let width: Int
     let height: Int
     var valid: Bool {
         !display_key.isEmpty && display_key.utf8.count <= 1024 && !display_key.contains("\0") &&
-            RemoteDisplayResolution(width: width, height: height).valid
+            RemoteDisplayResolution(width: width, height: height).valid && (pixel_size?.valid ?? true)
     }
 }
 
@@ -119,11 +151,14 @@ struct RemoteDisplayResolutionInfo: Decodable {
     let width: Int
     let height: Int
     let modes: [RemoteDisplayResolution]
+    let pixel_size: RemoteDisplayResolution?
+    var preference: RemoteDisplayResolutionPreference {
+        RemoteDisplayResolutionPreference(pixel_size: pixel_size, display_key: display_key,
+                                          width: width, height: height)
+    }
     var current: RemoteDisplayResolution { RemoteDisplayResolution(width: width, height: height) }
     var valid: Bool {
-        (0..<32).contains(display_id) && !display_key.isEmpty &&
-            display_key.utf8.count <= 1024 && !display_key.contains("\0") &&
-            current.valid && modes.count <= 256 && modes.allSatisfy(\.valid)
+        (0..<32).contains(display_id) && preference.valid && modes.count <= 256 && modes.allSatisfy(\.valid)
     }
 }
 
@@ -186,14 +221,12 @@ struct RemoteDisplayResolutionState {
         displays = actual
         if message.type == 16, let response = message.display_resolution {
             pending = false
-            failed = !response.accepted || !actual.contains {
+            let confirmed = actual.first {
                 $0.display_id == response.display_id && $0.display_key == response.display_key &&
                     $0.current == response.resolution
             }
-            if !failed {
-                return RemoteDisplayResolutionPreference(display_key: response.display_key,
-                    width: response.width, height: response.height)
-            }
+            failed = !response.accepted || confirmed == nil
+            return response.accepted ? confirmed?.preference : nil
         } else if pending, let requested, !actual.contains(where: {
             $0.display_id == requested.display_id && $0.display_key == requested.display_key &&
                 $0.modes.contains(requested.resolution)

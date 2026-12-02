@@ -5,12 +5,15 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.Capture.h>
 
+#include <chrono>
+#include <memory>
 #include <mutex>
-#include <thread>
 
 #include "wgc_session.h"
 
 namespace crossdesk {
+
+class HdrToneMapper;
 
 class WgcSessionImpl : public WgcSession {
   struct __declspec(uuid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1"))
@@ -53,20 +56,22 @@ class WgcSessionImpl : public WgcSession {
 
   int Pause() override;
   int Resume() override;
+  bool Sample(int fps) override;
 
  private:
   auto CreateD3D11Device();
   auto CreateCaptureItemForWindow(HWND hwnd);
   auto CreateCaptureItemForMonitor(HMONITOR hmonitor);
 
-  HRESULT CreateMappedTexture(winrt::com_ptr<ID3D11Texture2D> src_texture,
-                              unsigned int width = 0, unsigned int height = 0);
+  HRESULT CreateMappedTexture(ID3D11Texture2D* source);
+  winrt::Windows::Graphics::DirectX::DirectXPixelFormat CapturePixelFormat() const;
   void OnFrame(
       winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool const&
           sender,
       winrt::Windows::Foundation::IInspectable const& args);
   void OnClosed(winrt::Windows::Graphics::Capture::GraphicsCaptureItem const&,
                 winrt::Windows::Foundation::IInspectable const&);
+  void ReadFrameLocked(const winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame& frame);
 
   int InitializeLocked();
   void ReportFrameFailure(HRESULT error);
@@ -84,8 +89,15 @@ class WgcSessionImpl : public WgcSession {
   bool is_initialized_ = false;
   bool is_running_ = false;
   bool is_paused_ = false;
+  bool restart_on_sample_ = false;
   bool last_show_cursor_ = false;
   bool frame_failure_reported_ = false;
+  int applied_fps_ = 0;
+  std::chrono::steady_clock::time_point repeat_after_{};
+  std::chrono::steady_clock::time_point next_hdr_check_{};
+  float hdr_white_scale_ = 0;
+  std::unique_ptr<HdrToneMapper> hdr_tone_mapper_;
+  winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame pending_frame_{nullptr};
 
   wgc_session_observer* observer_ = nullptr;
 
@@ -106,10 +118,6 @@ class WgcSessionImpl : public WgcSession {
       FrameArrived_revoker capture_framepool_trigger_;
   winrt::Windows::Graphics::Capture::GraphicsCaptureItem::Closed_revoker
       capture_close_trigger_;
-
-  // message loop
-  std::thread loop_;
-  HWND hwnd_ = nullptr;
 };
 
 // template <typename T>
