@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include <display_stream_id.h>
 #include "localization.h"
 #include "platform/video_renderer.h"
 #include "rd_log.h"
@@ -219,6 +218,7 @@ void GuiRuntime::HandleServerControllerDisconnected(
     remote_input_.Disconnect(remote_id);
     devices_.OnControllerConnectionsChanged();
     connection_host_names_.erase(remote_id);
+    controller_history_.erase(remote_id);
     codec_status_controllers_.erase(remote_id);
     privacy_sessions_.Disconnected(remote_id);
     for (const auto& [id, status] : connection_status_) {
@@ -495,6 +495,7 @@ void GuiRuntime::CloseConnectionPeer() {
   {
     std::lock_guard lock(local_host_state_mutex_);
     mirrored_controllers_.clear();
+    detached_mirror_history_.clear();
     local_controller_info_.clear();
     local_host_status_.controllers_dirty = true;
   }
@@ -760,6 +761,7 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
         props->audio_capture_button_pressed_ = !background;
         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
         props->params_.user_id = props->local_id_.c_str();
+        props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
         props->params_.user_data = props->peer_events_.get();
         props->peer_ = MiniRtcCreatePeerWithVideoCodec(
@@ -773,11 +775,6 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
           return -1;
         }
 
-        const auto& displays = devices_.display_info_list();
-        for (size_t index = 0; index < displays.size(); ++index) {
-          const std::string stream_id = MakeDisplayStreamId(index);
-          MiniRtcAddVideoStream(props->peer_, stream_id.c_str());
-        }
         MiniRtcAddAudioStream(props->peer_, props->audio_label_.c_str());
         MiniRtcAddDataStream(props->peer_, props->data_label_.c_str(), false);
         MiniRtcAddDataStream(props->peer_, props->mouse_label_.c_str(), true);

@@ -276,8 +276,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
             preview_json.at("request_id").get<uint64_t>() > 0 &&
             preview_json.at("request_id").get<uint64_t>() <= UINT32_MAX &&
             preview_json.at("accepted").is_boolean()) {
-          props->preview_accepted_ = preview_json.at("accepted").get<bool>();
-          props->preview_ack_ = preview_json.at("request_id").get<uint32_t>();
+          std::lock_guard lock(props->video_settings_mutex_);
+          if (props->preview_subscription_supported_)
+            props->confirmed_frame_rate_.PreviewReply(
+                preview_json.at("request_id").get<uint32_t>(),
+                preview_json.at("accepted").get<bool>());
         }
       } catch (...) {
       }
@@ -324,9 +327,11 @@ void PeerEventHandler::OnReceiveDataBuffer(
       if (!props->video_settings_supported_ ||
           (remote_action.vs.frame_rate > 60 && !props->high_frame_rate_supported_)) return;
       if (remote_action.vs.accepted &&
-          static_cast<int32_t>(remote_action.vs.request_id -
-                               props->applied_video_settings_.request_id) >= 0) {
+          (!props->applied_video_settings_.accepted ||
+           static_cast<int32_t>(remote_action.vs.request_id -
+                                props->applied_video_settings_.request_id) > 0)) {
         props->applied_video_settings_ = remote_action.vs;
+        props->confirmed_frame_rate_.SetEncoderRate(remote_action.vs.frame_rate);
       }
       if (remote_action.vs.request_id != props->video_settings_.request_id) return;
       props->video_settings_pending_ = false;
@@ -567,6 +572,15 @@ void PeerEventHandler::OnReceiveDataBuffer(
       {
         std::unique_lock lock(runtime->connection_status_mutex_);
         runtime->connection_host_names_[remote_id] = host_name;
+        if (handler->incoming_history_) {
+          auto& history = runtime->controller_history_[remote_id];
+          auto& record = history.record;
+          if (record.remote_host_name != host_name || record.platform != remote_action.i.platform) {
+            record.remote_host_name = host_name;
+            record.platform = remote_action.i.platform;
+            if (history.store) runtime->QueueIncomingHistory(history);
+          }
+        }
         runtime->incoming_controllers_changed_ = true;
         if (source_id == runtime->control_data_label_) {
           if (remote_action.i.supports_video_codec_status)
