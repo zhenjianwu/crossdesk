@@ -63,7 +63,8 @@ function setup_options_and_dependencies(enable_dependencies)
             {system = false, configs = {shared = false}, override = true})
     end
     add_requires("spdlog 1.14.1", {system = false})
-    add_requires("slint 1.17.1", {configs = {shared = true}})
+    -- The bundled Slint recipe applies platform-specific patches.
+    add_requires("slint 1.17.1", {system = false, configs = {shared = true}})
     if is_plat("linux") then
         add_requires("crossdesk_sdl3 3.2.26", {alias = "libsdl3", system = false,
             configs = {shared = false}})
