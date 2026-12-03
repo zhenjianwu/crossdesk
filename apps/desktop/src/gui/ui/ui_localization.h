@@ -11,6 +11,7 @@
 
 #include <string>
 
+#include "../../privacy/privacy_screen_mode.h"
 #include "crossdesk_ui.h"
 #include "localization.h"
 
@@ -86,6 +87,10 @@ inline int ApplyMainWindowStrings(
   feedback.set_attachment_hint(Text(localization::Literal("请在 GitHub Issue 中附上导出的 ZIP 日志包，便于排查问题。", language)));
   feedback.set_close(Text(localization::message_close[language]));
   auto& strings = window->global<ui::UiStrings>();
+  strings.set_built_in_microphone(Text(localization::built_in_microphone[language]));
+  strings.set_microphone_setup_description(Text(localization::microphone_setup_description[language]));
+  strings.set_microphone_restart_description(Text(localization::microphone_restart_description[language]));
+  strings.set_microphone_package_description(Text(localization::microphone_package_description[language]));
   strings.set_system_permissions(Text(localization::system_permissions[language]));
   strings.set_manage_system_permissions(Text(localization::manage_system_permissions[language]));
   strings.set_permission_migration_running(Text(localization::permission_migration_running[language]));
@@ -162,9 +167,31 @@ inline int ApplyMainWindowStrings(
   strings.set_privacy_local_unlock(Text(localization::privacy_local_unlock[language]));
   strings.set_auto_virtual_display(Text(localization::auto_virtual_display[language]));
   strings.set_keyboard_settings(Text(localization::keyboard_settings[language]));
+#if defined(__APPLE__)
+  strings.set_swap_macos_ctrl_cmd(Text(localization::swap_remote_ctrl_cmd[language]));
+  strings.set_swap_macos_ctrl_cmd_hint(Text(localization::swap_remote_ctrl_cmd_hint[language]));
+#else
   strings.set_swap_macos_ctrl_cmd(Text(localization::swap_macos_ctrl_cmd[language]));
   strings.set_swap_macos_ctrl_cmd_hint(Text(localization::swap_macos_ctrl_cmd_hint[language]));
-  strings.set_privacy_black_screen(Text(localization::privacy_black_screen[language]));
+#endif
+  strings.set_privacy_mode(Text(localization::Literal("隐私屏模式", language)));
+  std::vector<slint::SharedString> privacy_modes;
+  for (auto mode : kPrivacyScreenModes) {
+    switch (mode) {
+      case PrivacyScreenMode::cover:
+        privacy_modes.emplace_back(localization::Literal("隐私提示画面", language));
+        break;
+      case PrivacyScreenMode::black:
+        privacy_modes.emplace_back(localization::Literal("纯黑画面", language));
+        break;
+      case PrivacyScreenMode::display_off:
+        privacy_modes.emplace_back(localization::Literal("关闭实体显示器", language));
+        break;
+    }
+  }
+  window->set_privacy_mode_options(
+      std::make_shared<slint::VectorModel<slint::SharedString>>(std::move(privacy_modes)));
+  strings.set_mute_local_audio(Text(localization::mute_local_audio[language]));
   strings.set_privacy_on_connect(Text(localization::privacy_on_connect[language]));
   strings.set_lock_on_disconnect(Text(localization::lock_on_disconnect[language]));
   strings.set_file_save_path(
